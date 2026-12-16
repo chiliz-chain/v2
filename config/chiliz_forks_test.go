@@ -111,11 +111,6 @@ func TestEmbeddedChilizForkSchedules(t *testing.T) {
 					t.Fatalf("t=%d: EthTransferLogs=%v but IsNativeTransferEvent=%v", ts, rules.EthTransferLogs, cfg.IsNativeTransferEvent(ts))
 				}
 			}
-			// NativeTransferEvent is not rolled out yet; it must not be scheduled in the
-			// shipped configs until the activation time is agreed.
-			if cfg.NativeTransferEventTime != nil {
-				t.Fatalf("nativeTransferEventTime=%d scheduled in an embedded config before rollout", *cfg.NativeTransferEventTime)
-			}
 		})
 	}
 }
@@ -169,47 +164,64 @@ func TestDragon8FixActivationNotInForkID(t *testing.T) {
 // (forkid.go:281, `strings.HasSuffix(field.Name, "Time")`). A field named
 // without that suffix is silently invisible on the wire — this test is what
 // catches such a rename, because the with-NativeTransferEvent ID below would no longer
-// differ from the shipped one.
+// differ from the unscheduled one.
 //
-// The shipped mainnet and spicy configs leave NativeTransferEvent nil, so their IDs must
-// keep the exact values develop produced before this change. The literals are
-// golden, computed once on develop (ce5ae3cde) with head=1<<40 and
-// time=2_000_000_000: never derive them in the test.
+// Before activation, a scheduled network must keep the hash develop produced
+// before NativeTransferEvent existed and announce the activation as Next, so
+// not-yet-upgraded peers stay compatible until the fork. The literals are
+// golden: the pre-activation hashes were computed on develop (ce5ae3cde) with
+// head=1<<40, and spicy's post-activation hash when its activation was
+// scheduled. Never derive them in the test.
 func TestNativeTransferEventInForkID(t *testing.T) {
 	const (
 		head                = uint64(1) << 40
-		time                = uint64(2_000_000_000)
+		later               = uint64(2_000_000_000)
 		nativeTransferEvent = uint64(2_000_000_000)
 	)
 	shipped := []struct {
 		name    string
 		config  *params.ChainConfig
 		genesis *types.Block
-		want    forkid.ID
+		// activation is the shipped NativeTransferEventTime, 0 if unscheduled.
+		activation uint64
+		before     forkid.ID
+		after      forkid.ID
 	}{
 		{
 			name:    "chiliz",
 			config:  ChilizMainnetGenesisConfig.Config,
 			genesis: ChilizMainnetGenesisConfig.ToBlock(),
-			want:    forkid.ID{Hash: [4]byte{0xab, 0xcd, 0x6c, 0x39}},
+			before:  forkid.ID{Hash: [4]byte{0xab, 0xcd, 0x6c, 0x39}},
+			after:   forkid.ID{Hash: [4]byte{0xab, 0xcd, 0x6c, 0x39}},
 		},
 		{
-			name:    "spicy",
-			config:  SpicyGenesisConfig.Config,
-			genesis: SpicyGenesisConfig.ToBlock(),
-			want:    forkid.ID{Hash: [4]byte{0x49, 0x98, 0xaa, 0xa8}},
+			name:       "spicy",
+			config:     SpicyGenesisConfig.Config,
+			genesis:    SpicyGenesisConfig.ToBlock(),
+			activation: 1797498000,
+			before:     forkid.ID{Hash: [4]byte{0x49, 0x98, 0xaa, 0xa8}, Next: 1797498000},
+			after:      forkid.ID{Hash: [4]byte{0xb7, 0xcf, 0x63, 0x74}},
 		},
 	}
 	for _, n := range shipped {
 		t.Run(n.name, func(t *testing.T) {
-			got := forkid.NewID(n.config, n.genesis, head, time)
-			if got != n.want {
-				t.Fatalf("shipped %s fork ID = %x/%d, want golden %x/%d", n.name, got.Hash, got.Next, n.want.Hash, n.want.Next)
+			beforeTime := later
+			if n.activation != 0 {
+				beforeTime = n.activation - 1
 			}
+			if got := forkid.NewID(n.config, n.genesis, head, beforeTime); got != n.before {
+				t.Fatalf("shipped %s fork ID at t=%d = %x/%d, want golden %x/%d", n.name, beforeTime, got.Hash, got.Next, n.before.Hash, n.before.Next)
+			}
+			if got := forkid.NewID(n.config, n.genesis, head, later); got != n.after {
+				t.Fatalf("shipped %s fork ID at t=%d = %x/%d, want golden %x/%d", n.name, later, got.Hash, got.Next, n.after.Hash, n.after.Next)
+			}
+			unscheduled := *n.config
+			unscheduled.NativeTransferEventTime = nil
 			withNativeTransferEvent := *n.config
 			withNativeTransferEvent.NativeTransferEventTime = new(uint64)
 			*withNativeTransferEvent.NativeTransferEventTime = nativeTransferEvent
-			if id := forkid.NewID(&withNativeTransferEvent, n.genesis, head, time); id == n.want {
+			base := forkid.NewID(&unscheduled, n.genesis, head, later)
+			if id := forkid.NewID(&withNativeTransferEvent, n.genesis, head, later); id == base {
 				t.Fatalf("%s fork ID unchanged by NativeTransferEventTime: %x/%d", n.name, id.Hash, id.Next)
 			}
 		})
@@ -301,12 +313,13 @@ func TestEmbeddedRolloutForkTimes(t *testing.T) {
 		cfg                     *params.ChainConfig
 		snake8FixTime           *uint64
 		deployerProxySunsetTime *uint64
+		nativeTransferEventTime *uint64
 	}{
-		{"chiliz", ChilizMainnetGenesisConfig.Config, nil, nil},
+		{"chiliz", ChilizMainnetGenesisConfig.Config, nil, nil, nil},
 		// COR-227 sunset: Thu 2026-10-08 08:00 UTC; COR-200 Snake8Fix two
-		// hours later, 10:00 UTC.
-		{"spicy", SpicyGenesisConfig.Config, u64(1791453600), u64(1791446400)},
-		{"scoville", ScovilleGenesisConfig.Config, nil, nil},
+		// hours later, 10:00 UTC. NativeTransferEvent: Thu 2026-12-17 09:00 UTC.
+		{"spicy", SpicyGenesisConfig.Config, u64(1791453600), u64(1791446400), u64(1797498000)},
+		{"scoville", ScovilleGenesisConfig.Config, nil, nil, nil},
 	}
 	for _, n := range networks {
 		t.Run(n.name, func(t *testing.T) {
@@ -316,6 +329,7 @@ func TestEmbeddedRolloutForkTimes(t *testing.T) {
 			}{
 				{"snake8FixTime", n.cfg.Snake8FixTime, n.snake8FixTime},
 				{"deployerProxySunsetTime", n.cfg.DeployerProxySunsetTime, n.deployerProxySunsetTime},
+				{"nativeTransferEventTime", n.cfg.NativeTransferEventTime, n.nativeTransferEventTime},
 			} {
 				if (f.got == nil) != (f.want == nil) || (f.got != nil && *f.got != *f.want) {
 					t.Errorf("%s = %v, want %v", f.key, deref(f.got), deref(f.want))
