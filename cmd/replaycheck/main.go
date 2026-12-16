@@ -1,6 +1,3 @@
-// Copyright 2026 The go-ethereum Authors
-// SPDX-License-Identifier: LGPL-3.0
-//
 // replaycheck answers one question: does *this* build reproduce the gas the chain charged?
 //
 // Give it a block number. It pulls the block, the receipts, each transaction in signed form
@@ -22,6 +19,12 @@
 //	replaycheck --governance                         # every executed governance proposal
 //	replaycheck --rpc https://spicy-rpc.chiliz.com --upgrades
 //	replaycheck --block 31384697 --save-fixture internal/replay/testdata
+//	replaycheck --rpc https://spicy-rpc.chiliz.com --full --block 14670000-14670500
+//
+// --full replays whole blocks instead — header checks, every transaction and
+// Parlia's Finalize, then receipts, bloom, state root and every touched account —
+// and exits 0 (all match), 1 (a mismatch) or 2 (nothing mismatched, but some block
+// could not be checked). See full.go and docs/replaycheck.md.
 //
 // The endpoint needs the debug namespace and enough history to trace the blocks asked for.
 // No chain state and no node of our own is required.
@@ -46,7 +49,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -55,6 +57,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/systemcontract"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/internal/replay"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
@@ -117,6 +120,18 @@ type options struct {
 	saveFixture string
 	remoteTrace bool
 	verbose     bool
+
+	// --full mode (full.go)
+	full    bool
+	workers int
+	every   uint64
+
+	// testSnapshots is served as if the endpoint carried Parlia snapshots; only the
+	// integration test sets it (see full_test.go).
+	testSnapshots map[common.Hash][]byte
+	// testConfig replaces the embedded fork schedule; only the integration test
+	// sets it, always to a copy.
+	testConfig *params.ChainConfig
 }
 
 func main() {
@@ -132,8 +147,14 @@ func main() {
 	flag.StringVar(&opts.saveFixture, "save-fixture", "", "directory to write a replay fixture per transaction, for committing as a regression test")
 	flag.BoolVar(&opts.remoteTrace, "remote-trace", false, "also report the gas the endpoint itself charges (debug_traceTransaction)")
 	flag.BoolVar(&opts.verbose, "v", false, "print every transaction, not just the diverging ones")
+	flag.BoolVar(&opts.full, "full", false, "replay whole blocks as import does (header checks, Process, Finalize, state) and list every difference")
+	flag.IntVar(&opts.workers, "workers", 1, "--full: blocks checked in parallel, one Parlia engine each")
+	flag.Uint64Var(&opts.every, "every", 1, "--full: check every K-th block of the --from/--to range")
 	flag.Parse()
 
+	if opts.full {
+		os.Exit(runFull(context.Background(), opts, os.Stdout))
+	}
 	if err := run(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -602,24 +623,7 @@ type rpcBlock struct {
 // call is CallContext with a few retries. Public endpoints drop the occasional connection
 // and a sweep is long enough that one transient failure should not throw away the run.
 func call(ctx context.Context, client *rpc.Client, result interface{}, method string, args ...interface{}) error {
-	var err error
-	for attempt := 0; attempt < 4; attempt++ {
-		if attempt > 0 {
-			select {
-			case <-time.After(time.Duration(attempt) * time.Second):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if err = client.CallContext(ctx, result, method, args...); err == nil {
-			return nil
-		}
-		// A JSON-RPC error is the endpoint answering, not failing: do not retry it.
-		if _, isRPCError := err.(rpc.Error); isRPCError {
-			return err
-		}
-	}
-	return err
+	return replay.Retry(ctx, func() error { return client.CallContext(ctx, result, method, args...) })
 }
 
 func blockNumber(ctx context.Context, client *rpc.Client) (uint64, error) {

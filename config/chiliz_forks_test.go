@@ -4,6 +4,8 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/core/forkid"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -103,6 +105,112 @@ func TestEmbeddedChilizForkSchedules(t *testing.T) {
 				if n.dragon8FixWithoutDragon8 && rules.Dragon8 {
 					t.Fatalf("t=%d: Dragon8 active on a network that schedules only Dragon8Fix", ts)
 				}
+				// Amsterdam is never scheduled on Chiliz, so this fork's log
+				// flag must track NativeTransferEvent alone.
+				if rules.EthTransferLogs != cfg.IsNativeTransferEvent(ts) {
+					t.Fatalf("t=%d: EthTransferLogs=%v but IsNativeTransferEvent=%v", ts, rules.EthTransferLogs, cfg.IsNativeTransferEvent(ts))
+				}
+			}
+			// NativeTransferEvent is not rolled out yet; it must not be scheduled in the
+			// shipped configs until the activation time is agreed.
+			if cfg.NativeTransferEventTime != nil {
+				t.Fatalf("nativeTransferEventTime=%d scheduled in an embedded config before rollout", *cfg.NativeTransferEventTime)
+			}
+		})
+	}
+}
+
+// TestSpicyDragon8FixActivation pins COR-257 on the real embedded Spicy config.
+// dragon8FixTime stays 1717582793: it is the epoch the Dragon8Fix table's years
+// count from and part of Spicy's fork ID, so moving it would shift both. The
+// activation (block 14,670,432) is stated by dragon8FixActivation instead.
+func TestSpicyDragon8FixActivation(t *testing.T) {
+	cfg := SpicyGenesisConfig.Config
+	if cfg.Dragon8FixTime == nil || *cfg.Dragon8FixTime != 1717582793 {
+		t.Fatalf("spicy dragon8FixTime = %v, want 1717582793 (table epoch and fork ID; never move it)", deref(cfg.Dragon8FixTime))
+	}
+	if cfg.Dragon8FixActivation == nil || *cfg.Dragon8FixActivation != 1717585240 {
+		t.Fatalf("spicy dragon8FixActivation = %v, want 1717585240 (block 14,670,432)", deref(cfg.Dragon8FixActivation))
+	}
+	for name, c := range map[string]*params.ChainConfig{"chiliz": ChilizMainnetGenesisConfig.Config, "scoville": ScovilleGenesisConfig.Config} {
+		if c.Dragon8FixActivation != nil {
+			t.Errorf("%s dragon8FixActivation = %d, want unset (activation = dragon8FixTime)", name, *c.Dragon8FixActivation)
+		}
+	}
+	if cfg.IsDragon8Fix(1717585236) {
+		t.Errorf("IsDragon8Fix(1717585236) = true; block 14,670,431 ran legacy Dragon8")
+	}
+	if !cfg.IsDragon8Fix(1717585240) {
+		t.Errorf("IsDragon8Fix(1717585240) = false; block 14,670,432 ran Dragon8Fix")
+	}
+}
+
+// TestDragon8FixActivationNotInForkID: core/forkid reflects every ChainConfig
+// field ending in "Time" or "Block" into the fork ID. dragon8FixActivation must
+// stay out of it (COR-257): the activation was never a fork boundary on the
+// wire, and adding one would split Spicy's handshake from every deployed node.
+func TestDragon8FixActivationNotInForkID(t *testing.T) {
+	genesis := SpicyGenesisConfig.ToBlock()
+	with := SpicyGenesisConfig.Config
+	without := *with
+	without.Dragon8FixActivation = nil
+	for _, ts := range []uint64{1717582792, 1717582793, 1717585236, 1717585240, 1717585241, 1900000000} {
+		got, want := forkid.NewID(with, genesis, 40_000_000, ts), forkid.NewID(&without, genesis, 40_000_000, ts)
+		if got != want {
+			t.Errorf("t=%d: fork ID %x/%d with dragon8FixActivation, %x/%d without", ts, got.Hash, got.Next, want.Hash, want.Next)
+		}
+	}
+}
+
+// TestNativeTransferEventInForkID pins both halves of NativeTransferEvent's fork-ID behaviour.
+//
+// NativeTransferEventTime is reflected into the fork ID because core/forkid/forkid.go
+// gatherForks reflects over every `*uint64` field whose name ends in "Time"
+// (forkid.go:281, `strings.HasSuffix(field.Name, "Time")`). A field named
+// without that suffix is silently invisible on the wire — this test is what
+// catches such a rename, because the with-NativeTransferEvent ID below would no longer
+// differ from the shipped one.
+//
+// The shipped mainnet and spicy configs leave NativeTransferEvent nil, so their IDs must
+// keep the exact values develop produced before this change. The literals are
+// golden, computed once on develop (ce5ae3cde) with head=1<<40 and
+// time=2_000_000_000: never derive them in the test.
+func TestNativeTransferEventInForkID(t *testing.T) {
+	const (
+		head                = uint64(1) << 40
+		time                = uint64(2_000_000_000)
+		nativeTransferEvent = uint64(2_000_000_000)
+	)
+	shipped := []struct {
+		name    string
+		config  *params.ChainConfig
+		genesis *types.Block
+		want    forkid.ID
+	}{
+		{
+			name:    "chiliz",
+			config:  ChilizMainnetGenesisConfig.Config,
+			genesis: ChilizMainnetGenesisConfig.ToBlock(),
+			want:    forkid.ID{Hash: [4]byte{0xab, 0xcd, 0x6c, 0x39}},
+		},
+		{
+			name:    "spicy",
+			config:  SpicyGenesisConfig.Config,
+			genesis: SpicyGenesisConfig.ToBlock(),
+			want:    forkid.ID{Hash: [4]byte{0x49, 0x98, 0xaa, 0xa8}},
+		},
+	}
+	for _, n := range shipped {
+		t.Run(n.name, func(t *testing.T) {
+			got := forkid.NewID(n.config, n.genesis, head, time)
+			if got != n.want {
+				t.Fatalf("shipped %s fork ID = %x/%d, want golden %x/%d", n.name, got.Hash, got.Next, n.want.Hash, n.want.Next)
+			}
+			withNativeTransferEvent := *n.config
+			withNativeTransferEvent.NativeTransferEventTime = new(uint64)
+			*withNativeTransferEvent.NativeTransferEventTime = nativeTransferEvent
+			if id := forkid.NewID(&withNativeTransferEvent, n.genesis, head, time); id == n.want {
+				t.Fatalf("%s fork ID unchanged by NativeTransferEventTime: %x/%d", n.name, id.Hash, id.Next)
 			}
 		})
 	}
@@ -112,8 +220,8 @@ func TestEmbeddedChilizForkSchedules(t *testing.T) {
 func probeTimestamps(cfg *params.ChainConfig) []uint64 {
 	var out []uint64
 	for _, ft := range []*uint64{
-		cfg.Dragon8Time, cfg.Dragon8FixTime, cfg.Snake8Time, cfg.Snake8FixTime,
-		cfg.Pepper8Time, cfg.Pipe8Time, cfg.DeployerProxySunsetTime,
+		cfg.Dragon8Time, cfg.Dragon8FixTime, cfg.Dragon8FixActivation, cfg.Snake8Time, cfg.Snake8FixTime,
+		cfg.Pepper8Time, cfg.Pipe8Time, cfg.DeployerProxySunsetTime, cfg.NativeTransferEventTime,
 	} {
 		if ft == nil {
 			continue
@@ -131,6 +239,53 @@ func deref(t *uint64) any {
 		return nil
 	}
 	return *t
+}
+
+// TestEmbeddedLiveForkTimes pins the activation timestamps of the Chiliz time
+// forks that are already live on each network. Unlike a rollout, these can
+// never move again: every node replays blocks produced under them, so a
+// missing or shifted key is a consensus break on sync, not a scheduling
+// choice. The golden literals come from the public chiliz-chain/v2 repo, whose
+// build the fleet runs, not from this repo — COR-363 found spicy's pepper8Time
+// had been absent here since the fork activated, so a private build would
+// skip the Pepper8 mint and fork off spicy at that block. nil means "never
+// scheduled on that network".
+func TestEmbeddedLiveForkTimes(t *testing.T) {
+	u64 := func(v uint64) *uint64 { return &v }
+	networks := []struct {
+		name                                        string
+		cfg                                         *params.ChainConfig
+		dragon8, dragon8Fix, snake8, pepper8, pipe8 *uint64
+	}{
+		// Mainnet schedules dragon8FixTime without dragon8Time (COR-184).
+		// dragon8Fix 2024-06-17 08:00, pepper8 2025-09-09 09:30,
+		// snake8 2025-10-14 09:00 UTC.
+		{"chiliz", ChilizMainnetGenesisConfig.Config,
+			nil, u64(1718611200), u64(1760432400), u64(1757410200), nil},
+		// dragon8 2024-04-29 09:10, dragon8Fix 2024-06-05 10:19,
+		// pepper8 2025-07-22 13:30, snake8 2025-08-12 09:30 UTC.
+		{"spicy", SpicyGenesisConfig.Config,
+			u64(1714381800), u64(1717582793), u64(1754991000), u64(1753191000), nil},
+		{"scoville", ScovilleGenesisConfig.Config, nil, nil, nil, nil, nil},
+	}
+	for _, n := range networks {
+		t.Run(n.name, func(t *testing.T) {
+			for _, f := range []struct {
+				key       string
+				got, want *uint64
+			}{
+				{"dragon8Time", n.cfg.Dragon8Time, n.dragon8},
+				{"dragon8FixTime", n.cfg.Dragon8FixTime, n.dragon8Fix},
+				{"snake8Time", n.cfg.Snake8Time, n.snake8},
+				{"pepper8Time", n.cfg.Pepper8Time, n.pepper8},
+				{"pipe8Time", n.cfg.Pipe8Time, n.pipe8},
+			} {
+				if (f.got == nil) != (f.want == nil) || (f.got != nil && *f.got != *f.want) {
+					t.Errorf("%s = %v, want %v", f.key, deref(f.got), deref(f.want))
+				}
+			}
+		})
+	}
 }
 
 // TestEmbeddedRolloutForkTimes pins the activation timestamps of the forks that

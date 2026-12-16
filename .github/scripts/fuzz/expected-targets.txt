@@ -36,8 +36,8 @@
 ./config 1
 ./consensus/misc/eip1559 1
 ./consensus/misc/eip4844 1
-./consensus/parlia 16
-./core/vm 3
+./consensus/parlia 17
+./core/vm 4
 ./core/vm/runtime 3
 ./core/vm/systemcontract 2
 ./params 2

@@ -40,17 +40,11 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	t.Parallel()
 
 	// Create an empty handler and ensure it's in snap sync mode
-	empty := newTestHandler()
-	if !empty.handler.snapSync.Load() {
-		t.Fatalf("snap sync disabled on pristine blockchain")
-	}
+	empty := newTestHandler(ethconfig.SnapSync)
 	defer empty.close()
 
 	// Create a full handler and ensure snap sync ends up disabled
-	full := newTestHandlerWithBlocks(1024)
-	if full.handler.snapSync.Load() {
-		t.Fatalf("snap sync not disabled on non-empty blockchain")
-	}
+	full := newTestHandlerWithBlocks(1024, ethconfig.SnapSync)
 	defer full.close()
 
 	// Sync up the two handlers via both `eth` and `snap`
@@ -60,8 +54,8 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	defer emptyPipeEth.Close()
 	defer fullPipeEth.Close()
 
-	emptyPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{1}, "", caps), emptyPipeEth, empty.txpool)
-	fullPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{2}, "", caps), fullPipeEth, full.txpool)
+	emptyPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{1}, "", caps), emptyPipeEth, empty.txpool, nil)
+	fullPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{2}, "", caps), fullPipeEth, full.txpool, nil)
 	defer emptyPeerEth.Close()
 	defer fullPeerEth.Close()
 
@@ -91,11 +85,18 @@ func testSnapSyncDisabling(t *testing.T, ethVer uint, snapVer uint) {
 	// Check that snap sync was disabled. Note: Chiliz/BSC set defaultMinSyncPeers
 	// to 1 (upstream go-ethereum uses 5), so the background chain syncer
 	// auto-starts a sync as soon as the single peer registers. Driving doSync
-	// manually here would race that background sync and return errBusy, so
-	// instead wait for the background sync to complete and disable snap sync.
-	// See COR-39.
+	// manually here (as upstream does) would race that background sync and
+	// return errBusy, so instead wait for the background sync to complete and
+	// switch the node out of snap sync. See COR-39.
+	//
+	// The completion condition is upstream's as of the v1.8.1 sync: handler
+	// .snapSync is no longer cleared on success (the downloader's syncModer now
+	// owns the mode), so polling it would pass vacuously.
 	deadline := time.Now().Add(30 * time.Second)
-	for empty.handler.snapSync.Load() {
+	for {
+		if empty.handler.synced.Load() && empty.handler.downloader.ConfigSyncMode() == ethconfig.FullSync {
+			return
+		}
 		if time.Now().After(deadline) {
 			t.Fatalf("snap sync not disabled after successful synchronisation")
 		}
@@ -145,8 +146,8 @@ func testChainSyncWithBlobs(t *testing.T, mode downloader.SyncMode, preCancunBlk
 	defer emptyPipeEth.Close()
 	defer fullPipeEth.Close()
 
-	emptyPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{1}, "", caps), emptyPipeEth, empty.txpool)
-	fullPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{2}, "", caps), fullPipeEth, full.txpool)
+	emptyPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{1}, "", caps), emptyPipeEth, empty.txpool, empty.chain.Config())
+	fullPeerEth := eth.NewPeer(ethVer, p2p.NewPeer(enode.ID{2}, "", caps), fullPipeEth, full.txpool, full.chain.Config())
 	defer emptyPeerEth.Close()
 	defer fullPeerEth.Close()
 

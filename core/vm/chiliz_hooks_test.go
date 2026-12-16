@@ -42,7 +42,7 @@ func newHookTestEVM(t *testing.T, proxyCode []byte, origin common.Address) (*EVM
 		CanTransfer: func(db StateDB, addr common.Address, amount *uint256.Int) bool {
 			return db.GetBalance(addr).Cmp(amount) >= 0
 		},
-		Transfer: func(db StateDB, sender, recipient common.Address, amount *uint256.Int) {
+		Transfer: func(db StateDB, sender, recipient common.Address, amount *uint256.Int, rules *params.Rules) {
 			db.SubBalance(sender, amount, tracing.BalanceChangeTransfer)
 			db.AddBalance(recipient, amount, tracing.BalanceChangeTransfer)
 		},
@@ -55,7 +55,7 @@ func newHookTestEVM(t *testing.T, proxyCode []byte, origin common.Address) (*EVM
 		Random:      &common.Hash{},
 	}
 	evm := NewEVM(ctx, statedb, hookTestChainConfig(), Config{})
-	evm.SetTxContext(TxContext{Origin: origin, GasPrice: new(big.Int)})
+	evm.SetTxContext(TxContext{Origin: origin, GasPrice: new(uint256.Int)})
 	return evm, statedb
 }
 
@@ -94,22 +94,22 @@ func TestHookDepthRestored(t *testing.T) {
 				}
 			}
 
-			_, _, err := evm.Call(origin, contract, nil, 1_000_000, new(uint256.Int))
+			_, _, err := evm.Call(origin, contract, nil, NewGasBudget(1_000_000), new(uint256.Int))
 			check("Call", err)
 
-			_, _, _, err = evm.Create(origin, stopCode, 1_000_000, new(uint256.Int))
+			_, _, _, err = evm.Create(origin, stopCode, NewGasBudget(1_000_000), new(uint256.Int))
 			check("Create", err)
 
-			_, _, err = evm.Call(origin, factory, nil, 1_000_000, new(uint256.Int))
+			_, _, err = evm.Call(origin, factory, nil, NewGasBudget(1_000_000), new(uint256.Int))
 			check("Call(factory)", err)
 
 			// The hook functions on their own, from a non-zero depth.
 			evm.depth = 3
-			_, err = applyChilizInvocationEvmHook(evm, contract, 1_000_000)
+			_, err = applyChilizInvocationEvmHook(evm, contract, NewGasBudget(1_000_000))
 			if !errors.Is(err, proxy.wantErr) || evm.depth != 3 {
 				t.Fatalf("applyChilizInvocationEvmHook: err=%v depth=%d, want %v / 3", err, evm.depth, proxy.wantErr)
 			}
-			_, err = applyChilizDeploymentEvmHook(evm, origin, contract, 1_000_000)
+			_, err = applyChilizDeploymentEvmHook(evm, origin, contract, NewGasBudget(1_000_000))
 			if !errors.Is(err, proxy.wantErr) || evm.depth != 3 {
 				t.Fatalf("applyChilizDeploymentEvmHook: err=%v depth=%d, want %v / 3", err, evm.depth, proxy.wantErr)
 			}
@@ -125,7 +125,7 @@ func TestHookDepthRestored(t *testing.T) {
 					}
 				},
 			}
-			_, _, err = evm.Call(origin, contract, nil, 1_000_000, new(uint256.Int))
+			_, _, err = evm.Call(origin, contract, nil, NewGasBudget(1_000_000), new(uint256.Int))
 			check("Call (traced)", err)
 			if len(depths) != 1 || depths[0] != 1 {
 				t.Fatalf("hook frame depths %v, want [1]", depths)

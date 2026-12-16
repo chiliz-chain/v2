@@ -101,14 +101,20 @@ var (
 	diffNoTurn                   = big.NewInt(1) // Block difficulty for out-of-turn signatures
 	validatorFrequencyDataPrefix = []byte("VFQ") // Prefix for validator frequency data in the header.Extra field
 	// 100 native token
-	maxSystemBalance                  = new(uint256.Int).Mul(uint256.NewInt(100), uint256.NewInt(params.Ether))
-	verifyVoteAttestationErrorCounter = metrics.NewRegisteredCounter("parlia/verifyVoteAttestation/error", nil)
-	updateAttestationErrorCounter     = metrics.NewRegisteredCounter("parlia/updateAttestation/error", nil)
-	validVotesfromSelfCounter         = metrics.NewRegisteredCounter("parlia/VerifyVote/self", nil)
-	doubleSignCounter                 = metrics.NewRegisteredCounter("parlia/doublesign", nil)
-	snake8FreqVerifySkippedCounter    = metrics.NewRegisteredCounter("parlia/snake8fix/verifySkipped", nil)
-	intentionalDelayMiningCounter     = metrics.NewRegisteredCounter("parlia/intentionalDelayMining", nil)
-	attestationVoteCountGauge         = metrics.NewRegisteredGauge("parlia/attestation/voteCount", nil)
+	maxSystemBalance                    = new(uint256.Int).Mul(uint256.NewInt(100), uint256.NewInt(params.Ether))
+	verifyVoteAttestationErrorCounter   = metrics.NewRegisteredCounter("parlia/verifyVoteAttestation/error", nil)
+	updateAttestationErrorCounter       = metrics.NewRegisteredCounter("parlia/updateAttestation/error", nil)
+	assembleVoteAttestationErrorCounter = metrics.NewRegisteredCounter("parlia/assembleVoteAttestation/error", nil)
+	assembleVoteAttestationSkipCounter  = metrics.NewRegisteredCounter("parlia/assembleVoteAttestation/skip", nil)
+	validVotesfromSelfCounter           = metrics.NewRegisteredCounter("parlia/VerifyVote/self", nil)
+	doubleSignCounter                   = metrics.NewRegisteredCounter("parlia/doublesign", nil)
+	snake8FreqVerifySkippedCounter      = metrics.NewRegisteredCounter("parlia/snake8fix/verifySkipped", nil)
+	intentionalDelayMiningCounter       = metrics.NewRegisteredCounter("parlia/intentionalDelayMining", nil)
+	attestationVoteCountGauge           = metrics.NewRegisteredGauge("parlia/attestation/voteCount", nil)
+	// NOTE: upstream's hardcoded `systemContracts` map is deliberately NOT
+	// restored here — Chiliz's isToSystemContract() reads the shared
+	// common/systemcontract registry plus the Pepper8/Pipe8 recipients instead
+	// (CLAUDE.md §2).
 )
 
 // Various error messages to mark blocks invalid. These should be private to
@@ -1027,6 +1033,31 @@ func (p *Parlia) VerifyUnsealedHeader(chain consensus.ChainHeaderReader, header 
 		}
 	}
 
+	// BlockAccessListHash (EIP-7928) and SlotNumber (EIP-7843) are trailing
+	// rlp:"optional" fields that the block seal does not commit to. Before
+	// Amsterdam they must be absent: honest blocks never set them, so without
+	// this check an unprivileged peer could append a crafted value to a
+	// validator-signed block, changing its block hash while leaving the seal
+	// valid. From Amsterdam they are required; their content is then bound by
+	// state validation (BlockAccessListHash is recomputed from execution) and
+	// the slot rules, not by the seal.
+	amsterdam := chain.Config().IsAmsterdam(header.Number, header.Time)
+	if !amsterdam {
+		if header.BlockAccessListHash != nil {
+			return fmt.Errorf("invalid BlockAccessListHash, have %#x, expected nil", header.BlockAccessListHash)
+		}
+		if header.SlotNumber != nil {
+			return fmt.Errorf("invalid SlotNumber, have %d, expected nil", *header.SlotNumber)
+		}
+	} else {
+		if header.BlockAccessListHash == nil {
+			return errors.New("header has nil BlockAccessListHash after Amsterdam")
+		}
+		if header.SlotNumber == nil {
+			return errors.New("header has nil SlotNumber after Amsterdam")
+		}
+	}
+
 	// All basic checks passed, verify cascading fields
 	return p.verifyCascadingFields(chain, header, parents)
 }
@@ -1496,6 +1527,11 @@ func (p *Parlia) assembleVoteAttestation(chain consensus.ChainHeaderReader, head
 		}
 	}
 	if targetHeaderParentSnap == nil {
+		// Not an error: quorum votes for a recent enough target simply haven't
+		// arrived yet by sealing time. Counted separately from real assemble
+		// errors so operators can distinguish "still catching up on votes"
+		// from an actual, persistent assembly failure.
+		assembleVoteAttestationSkipCounter.Inc(1)
 		return nil
 	}
 
@@ -2331,8 +2367,13 @@ func (p *Parlia) Seal(chain consensus.ChainHeaderReader, block *types.Block, res
 		err := p.assembleVoteAttestation(chain, header)
 		if err != nil {
 			/* If the vote attestation can't be assembled successfully, the blockchain won't get
-			   fast finalized, but it can be tolerated, so just report this error here. */
-			log.Debug("Assemble vote attestation failed when sealing", "err", err)
+			   fast finalized, but it can be tolerated, so just report this error here. This is a
+			   genuine assemble failure (not the routine "quorum votes not in yet" case, which
+			   returns nil and is tracked separately via assembleVoteAttestationSkipCounter), so
+			   it's worth surfacing above Debug and counting for alerting, symmetric to
+			   verifyVoteAttestationErrorCounter on the import side. */
+			assembleVoteAttestationErrorCounter.Inc(1)
+			log.Warn("Assemble vote attestation failed when sealing", "err", err)
 		}
 
 		// Sign all the things!
@@ -2521,25 +2562,6 @@ func getInflationPct(secondsPassed uint64) *big.Int {
 	}
 	inflationPct = math.Round(inflationPct*1e18) / 1e18
 	return big.NewInt(int64(inflationPct * 1e18))
-}
-
-// Returns amount of chz & inflation pct for specific block (part of dragon8)
-func getNewSupplyForBlock(forkTs uint64, currentTs uint64, lastSupply *big.Int) (*big.Int, *big.Int) {
-	// Calculate the new supply
-	secondsPassed := currentTs - forkTs
-	newIntroducedSupply := big.NewInt(0)
-	inflationPct := getInflationPct(secondsPassed)
-	newIntroducedSupply.Mul(lastSupply, inflationPct)
-	newIntroducedSupply.Div(newIntroducedSupply, big.NewInt(1e18))
-	newIntroducedSupply.Div(newIntroducedSupply, big.NewInt(100)) // inflPct is percent*1e18
-
-	// Calculate amount for 1 block
-	blockAmount := big.NewInt(0)
-	blockAmount.Div(newIntroducedSupply, big.NewInt(10512000)) // 10512000 blocks = ~1y
-
-	log.Trace("inflation details", "secondsSinceFork", secondsPassed, "newIntroducedSupply", newIntroducedSupply, "blockAmount", blockAmount)
-
-	return blockAmount, inflationPct
 }
 
 // Returns inflation %, supply, amount for the block (part of dragon8Fix)
@@ -2811,6 +2833,7 @@ func (p *Parlia) distributeIncoming(val common.Address, state vm.StateDB, header
 			inflationPct   *big.Int
 			lastSupply     *big.Int
 			newTotalSupply *big.Int
+			legacyDrift    bool
 		)
 
 		if p.chainConfig.IsDragon8Fix(header.Time) {
@@ -2823,7 +2846,18 @@ func (p *Parlia) distributeIncoming(val common.Address, state vm.StateDB, header
 			if err != nil {
 				return err
 			}
-			blockAmount, inflationPct = getNewSupplyForBlock(*p.chainConfig.Dragon8Time, header.Time, lastSupply)
+			inflationPct = getInflationPct(header.Time - *p.chainConfig.Dragon8Time)
+			// The float result is CPU-dependent, so an imported block's own value is
+			// used when it is within the drift tolerance (COR-317). Mining and
+			// packing keep this node's value.
+			if mode == systemTxImporting {
+				local := inflationPct
+				if inflationPct, err = p.legacyInflationPct(local, receivedTxs, header); err != nil {
+					return err
+				}
+				legacyDrift = inflationPct.Cmp(local) != 0
+			}
+			blockAmount = legacySupplyForBlock(lastSupply, inflationPct)
 			newTotalSupply = big.NewInt(0).Add(lastSupply, blockAmount)
 		}
 		state.AddBalance(coinbase, uint256.MustFromBig(blockAmount), tracing.BalanceChangeUnspecified)
@@ -2833,6 +2867,10 @@ func (p *Parlia) distributeIncoming(val common.Address, state vm.StateDB, header
 		log.Trace("distribute to tokenomics", "block hash", header.Hash(), "amount", blockAmount, "inflation", inflationPct, "newTotalSupply", newTotalSupply)
 		if err := p.distributeToTokenomics(blockAmount, inflationPct, val, newTotalSupply, state, header, chain, txs, receipts, receivedTxs, usedGas, mode, tracer); err != nil {
 			return err
+		}
+		// Counted only now that the whole deposit has been verified (COR-317).
+		if legacyDrift {
+			dragon8LegacyDriftCounter.Inc(1)
 		}
 	}
 
@@ -2952,8 +2990,8 @@ func (p *Parlia) getSystemMessage(from, toAddress common.Address, data []byte, v
 	return &core.Message{
 		From:     from,
 		GasLimit: math.MaxUint64 / 2,
-		GasPrice: big.NewInt(0),
-		Value:    value,
+		GasPrice: new(uint256.Int),
+		Value:    uint256.MustFromBig(value),
 		To:       &toAddress,
 		Data:     data,
 	}
@@ -2969,7 +3007,7 @@ func (p *Parlia) applyTransaction(
 	tracer *tracing.Hooks,
 ) (applyErr error) {
 	nonce := state.GetNonce(msg.From)
-	expectedTx := types.NewTransaction(nonce, *msg.To, msg.Value, msg.GasLimit, msg.GasPrice, msg.Data)
+	expectedTx := types.NewTransaction(nonce, *msg.To, msg.Value.ToBig(), msg.GasLimit, msg.GasPrice.ToBig(), msg.Data)
 	expectedHash := p.signer.Hash(expectedTx)
 
 	switch mode {
@@ -2989,22 +3027,7 @@ func (p *Parlia) applyTransaction(
 		}
 		actualTx := (*receivedTxs)[0]
 		if !bytes.Equal(p.signer.Hash(actualTx).Bytes(), expectedHash.Bytes()) {
-			return fmt.Errorf("expected tx hash %v, nonce %d, to %s, value %s, gas %d, gasPrice %s, data %s\ngot tx hash %v, nonce %d, to %s, value %s, gas %d, gasPrice %s, data %s",
-				expectedHash.String(),
-				expectedTx.Nonce(),
-				expectedTx.To().String(),
-				expectedTx.Value().String(),
-				expectedTx.Gas(),
-				expectedTx.GasPrice().String(),
-				hex.EncodeToString(expectedTx.Data()),
-				actualTx.Hash().Hex(),
-				actualTx.Nonce(),
-				actualTx.To().String(),
-				actualTx.Value().String(),
-				actualTx.Gas(),
-				actualTx.GasPrice().String(),
-				hex.EncodeToString(actualTx.Data()),
-			)
+			return &SystemTxMismatchError{Expected: expectedTx, ExpectedHash: expectedHash, Got: actualTx}
 		}
 		expectedTx = actualTx
 		// move to next
@@ -3059,7 +3082,13 @@ func (p *Parlia) applyTransaction(
 		root = state.IntermediateRoot(p.chainConfig.IsEIP158(header.Number)).Bytes()
 	}
 	*usedGas += gasUsed
-	tracingReceipt = types.NewReceipt(root, false, *usedGas)
+	// Continue the receipt (refund-inclusive) chain from the previous receipt;
+	// usedGas carries the block-level (refund-exclusive, EIP-7778) chain.
+	cumulativeGasUsed := gasUsed
+	if n := len(*receipts); n > 0 {
+		cumulativeGasUsed += (*receipts)[n-1].CumulativeGasUsed
+	}
+	tracingReceipt = types.NewReceipt(root, false, cumulativeGasUsed)
 	tracingReceipt.TxHash = expectedTx.Hash()
 	tracingReceipt.GasUsed = gasUsed
 
@@ -3361,17 +3390,18 @@ func applyMessage(
 		state.ClearAccessList()
 	}
 
-	ret, returnGas, err := evm.Call(
+	gasBudget := vm.NewGasBudget(msg.GasLimit)
+	ret, leftOverGas, err := evm.Call(
 		msg.From,
 		*msg.To,
 		msg.Data,
-		msg.GasLimit,
-		uint256.MustFromBig(msg.Value),
+		gasBudget,
+		msg.Value,
 	)
 	if err != nil && len(ret) > 64+4 {
 		log.Error("apply message failed", "msg", string(ret[64+4:]), "err", err)
 	}
-	return msg.GasLimit - returnGas, err
+	return leftOverGas.Used(gasBudget), err
 }
 
 // proposalKey build a key which is a combination of the block number and the proposer address.

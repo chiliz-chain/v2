@@ -26,15 +26,31 @@ jobs:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
+    # `make test` over the whole tree outgrew the runner's free disk with the
+    # v1.8.1 sync (go-ethereum v1.17.3 merge): the job died mid-test with
+    # "No space left on device". Drop preinstalled SDKs this job never uses.
+    - name: Free disk space
+      run: |
+        df -h /
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+        df -h /
+
     - name: Install Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go-version }}
+
+    - name: Let Go fetch the toolchain go.mod asks for
+      # setup-go@v6 exports GOTOOLCHAIN=local, which fails the build when go.mod needs a newer
+      # patch than the one cached on the runner. A workflow-level env: does not override that
+      # export; a later GITHUB_ENV write does. bash: on Windows, run: defaults to PowerShell.
+      shell: bash
+      run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
         
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v5
       with:
         # In order:
         # * Module download cache
@@ -83,14 +99,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - name: Install Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go-version }}
 
-    - name: Checkout code
-      uses: actions/checkout@v4
+    - name: Let Go fetch the toolchain go.mod asks for
+      # setup-go@v6 exports GOTOOLCHAIN=local, which fails the build when go.mod needs a newer
+      # patch than the one cached on the runner. A workflow-level env: does not override that
+      # export; a later GITHUB_ENV write does. bash: on Windows, run: defaults to PowerShell.
+      shell: bash
+      run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
 
-    - uses: actions/cache@v4
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    - uses: actions/cache@v5
       with:
         path: |
           ~/go/pkg/mod
@@ -159,5 +182,13 @@ jobs:
         # before this job existed. It contains no concurrency, so the detector
         # has nothing to observe in it. It still runs, unskipped, in the
         # unit-test job above.
+        #
+        # TestCAS20OldTailReleaseStopsOnExhaustion (upstream BEP-702, v1.8.1) is
+        # skipped here too. It asserts a wall-clock ratio (a starved run at
+        # least 3x faster than a funded one); under race instrumentation on a
+        # shared runner that ratio is noisy, and it failed on PR #112 (2.7ms vs
+        # 7.7ms) while passing locally under -race. A timing assertion, not a
+        # detected race: it is single-goroutine, and still runs in the unit-test
+        # job above.
         # shellcheck disable=SC2086
-        go test -race -timeout 25m -skip '^TestValidatorSelectionAlgorithm$' $pkgs
+        go test -race -timeout 25m -skip '^(TestValidatorSelectionAlgorithm|TestCAS20OldTailReleaseStopsOnExhaustion)$' $pkgs

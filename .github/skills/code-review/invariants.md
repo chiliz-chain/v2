@@ -39,7 +39,7 @@ The highest-risk area in the repository. `distributeIncoming()` is the most conf
 function — Dragon8/Pepper8/Pipe8 branching layered on BSC's reward logic.
 
 **Dragon8 — per-block inflation.** `getInflationPct()` (exponential decay
-`9.24·e^(−0.25·year)+1.60`, floored at 1.88% after year 13), `getNewSupplyForBlock()`,
+`9.24·e^(−0.25·year)+1.60`, floored at 1.88% after year 13), `legacySupplyForBlock()` (in `dragon8Fork.go`),
 `getNewSupplyForBlockDragon8Fix()` (hardcoded 14-year schedule), and `distributeToTokenomics()`,
 which deposits the mint plus gas fees into the Tokenomics contract (`0x…7006`) via
 `deposit(validator, newTotalSupply, inflationPct)`. When Dragon8 is active, BSC's system-reward
@@ -49,6 +49,28 @@ distribution is skipped entirely.
   `BlockNumberOrHashWithHash(header.ParentHash, false)` — never by number? (See COR-184 in
   `regressions.md`; this is the only by-number state read that ever existed in consensus.)
 - Is it still confined to the `else if IsDragon8(...)` branch, and still hard-fail there?
+- **Legacy float drift (COR-317).** `getInflationPct()` is CPU-dependent float64; on import the
+  legacy branch takes the block's `inflationPct` via `legacyInflationPct()` (`dragon8Fork.go`) when
+  it is a multiple of 1,024 and within 4 float steps of ours. Is the shim still there, still gated on
+  `mode == systemTxImporting` (mining/packing must keep the local value), still hard-fail outside
+  the tolerance, and are `blockAmount`/`newTotalSupply` still recomputed from our own `lastSupply`
+  rather than taken from the block? A wider tolerance needs a new measurement, not a guess.
+
+**Dragon8Fix on Spicy: activation ≠ epoch (COR-257).** Spicy's `dragon8FixTime` (1717582793) is the
+epoch the Dragon8Fix table's years count from; the chain actually switched to the table at block
+14,670,432 (1717585240). The activation is the genesis field `dragon8FixActivation` in
+`config/embedded/spicy.json`, read by `ChainConfig.IsDragon8Fix()`.
+
+- Does a change move Spicy's `dragon8FixTime` in `config/embedded/spicy.json`? That changes Spicy's
+  fork ID and shifts the table epoch, mispricing the ~815 blocks after every yearly rollover
+  (first 25,167,796–25,168,610). Always a finding.
+- Does `distributeIncoming()` still pass `*Dragon8FixTime` (the epoch), not the activation, to
+  `getNewSupplyForBlockDragon8Fix()`?
+- Is the activation still read inside `IsDragon8Fix()` (so `Rules.Dragon8Fix` agrees), and still
+  set only in spicy.json?
+- Does a change rename `Dragon8FixActivation` with a `Time` or `Block` suffix? `core/forkid`
+  reflects every such field into the fork ID, so that splits Spicy's handshake from every deployed
+  node. Always a finding.
 
 **Pepper8 / Pipe8 — one-time mints.** `pepper8Fork.go`, `pipe8Fork.go`, `common/pepper8/`,
 `common/pipe8/`. At each fork's activation block a fixed amount (148.6M CHZ for Pepper8, ~455.7M
@@ -73,6 +95,21 @@ recompute the bytes in `Finalize` → `verifySnake8FrequencyData()`.
 - Does it still **fail open** on `errSnake8StakeLookup` and condemn only on byte mismatch, while
   the sealer stays hard-fail?
 - Is the pre-fork latest-state path still uncached and still un-tightened?
+
+**NativeTransferEvent — native transfer logs before Amsterdam.** `nativeTransferEventTime` activates EIP-7708's balance
+movement `Transfer` logs while Amsterdam stays unscheduled. One derived `Rules.EthTransferLogs` flag
+(`IsAmsterdam || IsNativeTransferEvent`) gates `core/evm.go` (`Transfer`), `core/vm/instructions.go`
+(SELFDESTRUCT) and `core/state_transition.go` (`LogsForBurnAccounts`).
+
+- Do all three sites still read `EthTransferLogs`, with no inline `IsAmsterdam || IsNativeTransferEvent` and no
+  reintroduced `IsAmsterdam` gate?
+- Is the flag still derived in `Rules()` so a future upstream emission site has one place to pass?
+- Does the Tokenomics deposit test drive both `systemTxMining` and `systemTxImporting`, and does it
+  assert identical logs plus exactly one 7708 log with the deposit tx's value as `Data`?
+- Known limit: NativeTransferEvent never mints, and credits made outside the EVM (Dragon8 mint, coinbase fee
+  credit, Pepper8/Pipe8 mints) emit no log; value-carrying system txs do. `eth_simulateV1` with
+  `traceTransfers: true` adds its own synthetic `Transfer` from `0xEeee…EEeE`, as upstream does under
+  Amsterdam.
 
 **Other pins.** The bid-block `signableSystemTxSelectors` assertion in `New()` stays wrapped in
 `PlatoBlock != nil && FeynmanTime != nil`; `systemRewardPercent = 5`; `defaultEpochLength` is a

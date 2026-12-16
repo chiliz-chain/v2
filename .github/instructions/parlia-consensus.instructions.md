@@ -25,6 +25,18 @@ valid block that the rest of the fleet accepted.
   condemn blocks over a value that is then discarded.
 - It must stay **hard-fail** in that branch — the value feeds the mint, so failing open would
   diverge consensus. This is the opposite of the Snake8Fix rule below; do not "unify" them.
+- The legacy branch's `inflationPct` comes from float64 math whose last bits depend on the CPU
+  (COR-317). On import only, `legacyInflationPct()` takes the block's value when it is a multiple
+  of 1,024 and within 4 float steps of ours, and errors otherwise. Flag a change that drops the
+  `mode == systemTxImporting` gate (mining must not copy anything), turns the error into a log,
+  widens the tolerance without a new cross-CPU measurement, or takes `blockAmount`/`newTotalSupply`
+  from the block instead of recomputing them from our own `lastSupply`.
+- `getNewSupplyForBlockDragon8Fix()` must keep receiving `*Dragon8FixTime` as its epoch. On Spicy
+  that is **not** the activation (COR-257): the chain switched to the table at 1717585240, which
+  `ChainConfig.IsDragon8Fix()` reads from spicy.json's `dragon8FixActivation`. Flag a change that passes the
+  activation as the epoch, or that moves Spicy's `dragon8FixTime` instead: both misprice the ~815
+  blocks after every yearly rollover (first 25,167,796–25,168,610), and the latter also changes
+  Spicy's fork ID.
 
 ## Snake8 — validator frequency data in the header
 

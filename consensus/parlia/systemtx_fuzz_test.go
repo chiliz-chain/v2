@@ -465,7 +465,7 @@ func FuzzSystemTxClassification(f *testing.F) {
 		if effBSC.Cmp(wantEff) != 0 {
 			t.Fatalf("EffectiveGasPriceForBSC = %s, want %s (kind=%d gasPrice=%d cap=%d tip=%d)", effBSC, wantEff, kind, gasPrice, feeCap, tip)
 		}
-		if msg.GasPrice.Cmp(wantMsgPrice) != 0 {
+		if msg.GasPrice.ToBig().Cmp(wantMsgPrice) != 0 {
 			t.Fatalf("msg.GasPrice = %s, want %s (kind=%d gasPrice=%d cap=%d tip=%d baseFee=%v)", msg.GasPrice, wantMsgPrice, kind, gasPrice, feeCap, tip, headerBaseFee)
 		}
 		if dynamic && tip == 0 && feeCap > 0 && effBSC.Sign() != 0 {
@@ -475,7 +475,7 @@ func FuzzSystemTxClassification(f *testing.F) {
 		// what preCheck compares against the header's blob base fee) and must
 		// be absent on every other envelope.
 		if kind == fuzzKindBlob {
-			if msg.BlobGasFeeCap == nil || msg.BlobGasFeeCap.Cmp(new(big.Int).SetUint64(blobFeeCap)) != 0 {
+			if msg.BlobGasFeeCap == nil || msg.BlobGasFeeCap.ToBig().Cmp(new(big.Int).SetUint64(blobFeeCap)) != 0 {
 				t.Fatalf("msg.BlobGasFeeCap = %v, want %d", msg.BlobGasFeeCap, blobFeeCap)
 			}
 			if len(msg.BlobHashes) != 1 || msg.BlobHashes[0] != fuzzBlobHashFromSeed(kindSeed) {

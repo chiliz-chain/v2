@@ -95,6 +95,14 @@ func chilizForkProbes(c *ChainConfig) []chilizForkProbe {
 			helper: func(c *ChainConfig, _ *big.Int, ts uint64) bool { return c.IsDeployerProxySunsetTime(ts) },
 			rule:   func(r Rules) bool { return r.DeployerProxySunset },
 		},
+		{
+			// NativeTransferEvent has no Rules flag of its own: it feeds EthTransferLogs
+			// together with Amsterdam. The fuzzed config never enables
+			// Amsterdam, so the two views must agree here.
+			name: "NativeTransferEvent", scheduled: c.NativeTransferEventTime != nil,
+			helper: func(c *ChainConfig, _ *big.Int, ts uint64) bool { return c.IsNativeTransferEvent(ts) },
+			rule:   func(r Rules) bool { return r.EthTransferLogs },
+		},
 	}
 }
 
@@ -126,6 +134,7 @@ func newFuzzedChilizConfig(
 	ruSet bool, ru uint64, doSet bool, do uint64, dhfSet bool, dhf uint64, dfSet bool, df uint64,
 	d8Set bool, d8 uint64, d8fSet bool, d8f uint64, s8Set bool, s8 uint64, s8fSet bool, s8f uint64,
 	p8Set bool, p8 uint64, pi8Set bool, pi8 uint64, dpsSet bool, dps uint64,
+	nteSet bool, nte uint64,
 ) *ChainConfig {
 	return &ChainConfig{
 		ChainID:                 big.NewInt(88888),
@@ -142,6 +151,7 @@ func newFuzzedChilizConfig(
 		Pepper8Time:             optTime(p8Set, p8),
 		Pipe8Time:               optTime(pi8Set, pi8),
 		DeployerProxySunsetTime: optTime(dpsSet, dps),
+		NativeTransferEventTime: optTime(nteSet, nte),
 	}
 }
 
@@ -150,28 +160,28 @@ func FuzzChilizForkRules(f *testing.F) {
 	f.Add(false, uint64(0), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0),
-		false, uint64(0), uint64(0), uint64(0), uint64(0))
+		false, uint64(0), uint64(0), uint64(0), uint64(0), false, uint64(0))
 	// Everything at genesis, probe at genesis and far ahead.
 	f.Add(true, uint64(0), true, uint64(0), true, uint64(0), true, uint64(0),
 		true, uint64(0), true, uint64(0), true, uint64(0), true, uint64(0),
 		true, uint64(0), true, uint64(0), true, uint64(0),
-		false, uint64(0), uint64(0), uint64(1<<40), uint64(1<<40))
+		false, uint64(0), uint64(0), uint64(1<<40), uint64(1<<40), true, uint64(0))
 	// Mainnet-shaped schedule (Dragon8Time absent, Dragon8Fix present — see
 	// config.TestEmbeddedChilizForkSchedules), probe one second before Snake8.
 	f.Add(true, uint64(0), true, uint64(0), true, uint64(0), true, uint64(5765560),
 		false, uint64(0), true, uint64(1718611200), true, uint64(1760432400), false, uint64(0),
 		true, uint64(1757410200), false, uint64(0), false, uint64(0),
-		false, uint64(5765560), uint64(1760432399), uint64(1), uint64(1))
+		false, uint64(5765560), uint64(1760432399), uint64(1), uint64(1), false, uint64(0))
 	// Exact activation boundaries for a block and a time fork.
 	f.Add(true, uint64(100), false, uint64(0), false, uint64(0), false, uint64(0),
 		true, uint64(1000), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), true, uint64(2000),
-		false, uint64(100), uint64(1000), uint64(0), uint64(1000))
+		false, uint64(100), uint64(1000), uint64(0), uint64(1000), true, uint64(1000))
 	// nil block number at the first probe point.
 	f.Add(true, uint64(0), true, uint64(0), true, uint64(0), true, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0),
-		true, uint64(0), uint64(0), uint64(7), uint64(7))
+		true, uint64(0), uint64(0), uint64(7), uint64(7), false, uint64(0))
 	// The four block forks at four distinct heights, probed low and high. Every
 	// other seed gives RuntimeUpgrade/DeployOrigin/DeploymentHookFix the same
 	// height (0), so a Rules() line that reads the wrong one of those three
@@ -182,27 +192,28 @@ func FuzzChilizForkRules(f *testing.F) {
 	f.Add(true, uint64(10), true, uint64(20), true, uint64(30), true, uint64(40),
 		false, uint64(0), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0),
-		false, uint64(15), uint64(0), uint64(10), uint64(0))
+		false, uint64(15), uint64(0), uint64(10), uint64(0), false, uint64(0))
 	f.Add(true, uint64(10), true, uint64(20), true, uint64(30), true, uint64(40),
 		false, uint64(0), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0),
-		false, uint64(35), uint64(0), uint64(10), uint64(0))
+		false, uint64(35), uint64(0), uint64(10), uint64(0), false, uint64(0))
 	// Saturation at the top of the range.
 	f.Add(true, uint64(math.MaxUint64), false, uint64(0), false, uint64(0), false, uint64(0),
 		true, uint64(math.MaxUint64), false, uint64(0), false, uint64(0), false, uint64(0),
 		false, uint64(0), false, uint64(0), false, uint64(0),
-		false, uint64(math.MaxUint64-1), uint64(math.MaxUint64-1), uint64(5), uint64(5))
+		false, uint64(math.MaxUint64-1), uint64(math.MaxUint64-1), uint64(5), uint64(5), true, uint64(math.MaxUint64))
 
 	f.Fuzz(func(t *testing.T,
 		ruSet bool, ru uint64, doSet bool, do uint64, dhfSet bool, dhf uint64, dfSet bool, df uint64,
 		d8Set bool, d8 uint64, d8fSet bool, d8f uint64, s8Set bool, s8 uint64, s8fSet bool, s8f uint64,
 		p8Set bool, p8 uint64, pi8Set bool, pi8 uint64, dpsSet bool, dps uint64,
 		numNil bool, num uint64, ts uint64, dnum uint64, dts uint64,
+		nteSet bool, nte uint64,
 	) {
 		cfg := newFuzzedChilizConfig(
 			ruSet, ru, doSet, do, dhfSet, dhf, dfSet, df,
 			d8Set, d8, d8fSet, d8f, s8Set, s8, s8fSet, s8f,
-			p8Set, p8, pi8Set, pi8, dpsSet, dps,
+			p8Set, p8, pi8Set, pi8, dpsSet, dps, nteSet, nte,
 		)
 
 		// Two probe points with (num2, ts2) >= (num, ts). A nil block number
@@ -272,6 +283,7 @@ func chilizFields(c *ChainConfig) map[string]any {
 		"Pepper8Time":             derefTime(c.Pepper8Time),
 		"Pipe8Time":               derefTime(c.Pipe8Time),
 		"DeployerProxySunsetTime": derefTime(c.DeployerProxySunsetTime),
+		"NativeTransferEventTime": derefTime(c.NativeTransferEventTime),
 	}
 }
 

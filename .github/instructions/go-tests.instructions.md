@@ -16,6 +16,10 @@ is in the production code.
 - `TestReplayFixtures` (`internal/replay`) re-executes real historical mainnet/spicy transactions
   and pins the gas the chain charged. Its `testdata` values are chain history. Adding fixtures is
   fine; retuning them is not.
+- `TestFullBlockFixtures` (`internal/replay`) replays whole blocks from `testdata/full` and pins the
+  verdict and the kinds of difference. Same rule: `expect` flips only in the PR that fixes the
+  block. The tamper tests next to it (`TestFullTampered*`, `TestFullDroppedAccount`,
+  `TestFullContractReadFailureIsUnchecked`) pin that bad data is "could not check", never a verdict.
 
 The `snake8fix_test.go` suite similarly pins producer pinning, verifier rejection, the pre-fork
 skip, sealer refusal and deterministic zero-stake degradation.

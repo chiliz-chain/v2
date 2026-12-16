@@ -20,14 +20,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - name: Install Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go-version }}
+
+    - name: Let Go fetch the toolchain go.mod asks for
+      # setup-go@v6 exports GOTOOLCHAIN=local, which fails the build when go.mod needs a newer
+      # patch than the one cached on the runner. A workflow-level env: does not override that
+      # export; a later GITHUB_ENV write does. bash: on Windows, run: defaults to PowerShell.
+      shell: bash
+      run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
         
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v5
       with:
         # In order:
         # * Module download cache
@@ -53,3 +60,29 @@ jobs:
         ANDROID_HOME: "" # Skip android test
       run: |
         make lint
+
+  # Offline tests for the BSC upstream-sync helpers (COR-380). That workflow
+  # runs weekly against live GitHub, Slack and Linear, so a broken message path
+  # is otherwise only discovered on the Monday it is taken. Seconds to run.
+  bsc-sync-scripts:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    # Installs bats-core plus the bats-support / bats-assert libraries the
+    # tests load. Third-party action, so pinned to a commit (tag 4.0.0).
+    - name: Set up bats
+      id: setup-bats
+      uses: bats-core/bats-action@77d6fb60505b4d0d1d73e48bd035b55074bbfb43 # 4.0.0
+      with:
+        bats-version: 1.14.0
+        detik-install: false
+        file-install: false
+
+    - name: Test the BSC sync helper scripts
+      env:
+        BATS_LIB_PATH: ${{ steps.setup-bats.outputs.lib-path }}
+      run: bats --print-output-on-failure .github/scripts/bsc-sync/tests
