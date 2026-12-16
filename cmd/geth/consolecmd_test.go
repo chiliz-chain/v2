@@ -38,7 +38,10 @@ const (
 // memory and disk IO. If the args don't set --datadir, the
 // child g gets a temporary data directory.
 func runMinimalGeth(t *testing.T, args ...string) *testgeth {
-	// --spicy (Chiliz testnet) for a pre-configured Parlia genesis
+	// --spicy (Chiliz testnet) for a pre-configured Parlia genesis. Upstream's
+	// "--chapel --networkid 97" cannot be used here: Chiliz keeps NetworkIdFlag
+	// in the CheckExclusive set alongside the preset-network flags
+	// (cmd/utils/flags.go SetEthConfig), so the pair is rejected.
 	// --syncmode=full to avoid allocating fast sync bloom
 	allArgs := []string{"--spicy", "--syncmode=full", "--port", "0",
 		"--nat", "none", "--nodiscover", "--maxpeers", "0", "--cache", "64",

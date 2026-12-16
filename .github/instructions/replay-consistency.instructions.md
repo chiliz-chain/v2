@@ -47,3 +47,20 @@ resync stops dead at a block the fleet already produced.
 **A diff that edits expected values in `internal/replay/testdata` is a finding, not a fix.** Those
 numbers are chain history. If the fixture fails, the change altered replay semantics; the change
 is what needs fixing. Adding *new* fixtures is fine.
+
+`internal/replay/TestFullBlockFixtures` does the same for **whole blocks** (`testdata/full/*.json.gz`,
+captured by `replaycheck --full --save-fixture`): header checks, `Process`, Parlia's `Finalize`,
+receipts, state root and every touched account. It catches what gas-only replay cannot — a system
+transaction this build generates differently (COR-172/COR-257: a wrong Tokenomics deposit matches
+on gas and is still rejected by `Finalize`). A fixture's `expect`/`expectDiffs` flip only in the PR
+that fixes that block, and the PR should say so; flipping one anywhere else is the same finding as
+retuning a gas fixture.
+
+`internal/replay` and `cmd/replaycheck` must never trust an RPC answer beyond the endpoint's header
+chain: every value is checked against a hash this build computes (block hash, header links,
+`eth_getProof` against the state root, receipt root, code hash), and a field the covering root does
+not commit to (e.g. a receipt's `gasUsed` or `transactionHash`) is derived, not read. The header
+chain itself is trusted — only block 0 is compared with this build's genesis — so a coherent
+non-canonical endpoint gets a verdict about its own chain. A change that uses a field of an RPC
+answer without such a check, reads a header outside `ensureHeaders`, or that turns a failed check
+into a verdict instead of "could not check", is a finding.

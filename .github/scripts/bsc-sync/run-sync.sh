@@ -29,7 +29,22 @@
 #   SKIP_AGENT=1     never call the agent; treat every conflict as 🔴 and stop
 #   CLAUDE_BIN       agent binary (default: claude)
 #   CLAUDE_MODEL     optional model override passed as --model
+#   KEEP_AGENT_CALLS=1  keep the calls.tsv already in AGENT_REPORT_DIR (the
+#                    workflow: it holds the preflight's row). Otherwise a run
+#                    starts a fresh one, so a local re-run doesn't add up the
+#                    last run's calls.
+#   RUN_URL          optional link to the workflow run, for the report's
+#                    pointer to the per-call cost breakdown
+#   IMPACT_TIMEOUT   per-call limit for the release-impact report (default:
+#                    30m). It has its own, short limit: checked against the
+#                    full AGENT_TIMEOUT, a raised BSC_SYNC_AGENT_TIMEOUT made
+#                    the report the first thing skipped for "no time left".
+#   IMPACT_MODEL     optional model for the release-impact report only
+#                    (defaults to CLAUDE_MODEL; the report needs less than
+#                    conflict resolution does)
 # If the agent binary is missing, behaviour is the same as SKIP_AGENT=1.
+# Timeouts, transient-failure retries and cost accounting live in agent-lib.sh
+# (AGENT_TIMEOUT, AGENT_MAX_ATTEMPTS, AGENT_RETRY_DELAY, AGENT_MAX_BUDGET_USD).
 #
 set -euo pipefail
 
@@ -42,23 +57,36 @@ REPORT_MD="${REPORT_MD:-$REPO_ROOT/bsc-sync-report.md}"
 OUTPUTS_ENV="${OUTPUTS_ENV:-$REPO_ROOT/bsc-sync.env}"
 AGENT_REPORT_DIR="${AGENT_REPORT_DIR:-$REPO_ROOT/.bsc-sync-agent}"
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
+# shellcheck source=SCRIPTDIR/agent-lib.sh
+. "$SCRIPT_DIR/agent-lib.sh"
 
 [ "$#" -ge 1 ] || { echo "usage: run-sync.sh <tag> [<tag> ...]" >&2; exit 2; }
 TAGS=("$@")
 
 mkdir -p "$AGENT_REPORT_DIR"
+IMPACT_TIMEOUT="${IMPACT_TIMEOUT:-30m}"
+if ! valid_duration "$IMPACT_TIMEOUT"; then
+  echo "::warning::IMPACT_TIMEOUT=$IMPACT_TIMEOUT is not a positive duration like 90, 30s or 30m — using 30m" >&2
+  IMPACT_TIMEOUT=30m
+fi
+[ "${KEEP_AGENT_CALLS:-}" = 1 ] || rm -f "$AGENT_REPORT_DIR/calls.tsv" "$AGENT_REPORT_DIR/calls.inflight"
 
 # --- counters & report state ------------------------------------------------
 n_clean=0; n_high=0; n_low=0; n_unresolved=0; n_skipped=0; n_failed=0
 n_agent_error=0           # tags where the agent failed to run (API error, etc.)
 n_unverified=0            # tags committed but with no machine-readable agent report
+n_no_agent=0              # tags with conflicts that stopped the run: no agent to resolve them
+stop_reason=""            # why the run stopped before the last tag (single line, for Slack/gate)
 agent_hard_error=false    # a runtime agent failure occurred (fatal for the run)
 declare -a ROWS=()        # markdown table rows
 declare -a NOTES=()       # free-form notes for the PR body
 synced_tags=()            # tags actually committed (clean or resolved)
 errored_tags=()           # tags the agent failed to resolve at runtime
+agent_error_msg=""        # last line of the first failing agent log (for Slack)
 last_committed=""
 base_commit="$(git rev-parse HEAD)"   # our tree before any merge (for the impact report)
+# The last-synced tag before this run: what the run's size is measured from.
+from_tag="${FROM_TAG:-$(tr -d '[:space:]' < "$REPO_ROOT/.github/bsc-sync/last-synced-tag" 2>/dev/null || true)}"
 
 log()  { printf '\033[0;36m[bsc-sync]\033[0m %s\n' "$*" >&2; }
 warn() { printf '\033[0;33m[bsc-sync]\033[0m %s\n' "$*" >&2; }
@@ -85,6 +113,45 @@ files_with_markers() {
   git grep -lE '^(<{7}|={7}|>{7})( |$)' -- . 2>/dev/null || true
 }
 
+# Undo everything since the current tag's merge started, whatever state an
+# interrupted agent left: a merge in progress, half-edited or staged files, new
+# files, even a commit of its own. `git merge --abort` alone handles only the
+# first; if the agent had committed, there is nothing to abort and the tree
+# would keep its partial work.
+# Safe only because the run refuses to start on a checkout with local changes
+# (see the check before the main loop): everything this removes was created by
+# the run itself.
+#
+# If the checkout cannot be restored (an index.lock left by a killed agent, a
+# broken worktree), nothing after this point can be trusted: a retry would work
+# on the half-done tree, and a later commit could carry the agent's partial
+# work into the PR. So it is fatal — the run exits, and nothing is delivered.
+# These run inside `if ! invoke_agent`, where set -e does not apply, hence the
+# explicit checks.
+reset_to_pre_merge() {
+  git merge --abort 2>/dev/null || true
+  if ! git reset -q --hard "$pre_merge_head" || ! git clean -fdq; then
+    # (git clean: untracked, not ignored — the scratch dir and build output stay)
+    echo "run-sync.sh: FATAL: could not restore the checkout to $pre_merge_head — stopping; nothing from this run is safe to deliver" >&2
+    exit 3
+  fi
+}
+
+# Before retrying a transient agent failure: back to <tag>'s pristine conflict
+# state, then merge it again (deterministic: the same conflicts come back).
+remerge_tag() {
+  local tag="$1"
+  reset_to_pre_merge
+  rm -f "$AGENT_REPORT_DIR/report-$tag.json"
+  # Expected to stop on conflicts (non-zero): what matters is that the same
+  # conflict state is back, or the retry would resolve something else.
+  git merge --no-ff --no-edit "$tag" >/dev/null 2>>"$AGENT_REPORT_DIR/merge-$tag.err" || true
+  if [ -z "$(git ls-files --unmerged)" ]; then
+    echo "run-sync.sh: FATAL: re-merging $tag for a retry did not recreate its conflicts — stopping" >&2
+    exit 3
+  fi
+}
+
 invoke_agent() {
   local tag="$1" report_path="$2"
   local conflicted; conflicted="$(git diff --name-only --diff-filter=U | sed 's/^/- /')"
@@ -92,9 +159,8 @@ invoke_agent() {
   local model_args=(); [ -n "${CLAUDE_MODEL:-}" ] && model_args=(--model "$CLAUDE_MODEL")
   log "Invoking agent ($CLAUDE_BIN) to resolve $(printf '%s' "$conflicted" | grep -c . ) file(s)..."
   # ${arr[@]+"${arr[@]}"} keeps empty-array expansion safe under `set -u` (bash 3.2).
-  printf '%s\n' "$prompt" \
-    | "$CLAUDE_BIN" --print --dangerously-skip-permissions ${model_args[@]+"${model_args[@]}"} \
-        >"$AGENT_REPORT_DIR/agent-$tag.log" 2>&1
+  run_agent_retrying "$AGENT_REPORT_DIR/agent-$tag" "remerge_tag $(printf '%q' "$tag")" \
+    ${model_args[@]+"${model_args[@]}"} <<<"$prompt"
 }
 
 # Build the release-impact prompt: base ref, synced tags, output path.
@@ -107,15 +173,38 @@ build_impact_prompt() {
   printf '%s' "$tpl"
 }
 
+# The release-impact report is one short pass: it runs, and is checked against
+# the deadline, with its own limit (IMPACT_TIMEOUT), not the conflict calls'.
+# `local` is dynamic in bash, so agent-lib.sh sees it for this call and its
+# retries.
 invoke_impact_agent() {
   local base="$1" tags="$2" impact_path="$3"
+  local AGENT_TIMEOUT="$IMPACT_TIMEOUT"
   local prompt; prompt="$(build_impact_prompt "$base" "$tags" "$impact_path")"
-  local model_args=(); [ -n "${CLAUDE_MODEL:-}" ] && model_args=(--model "$CLAUDE_MODEL")
+  local model="${IMPACT_MODEL:-${CLAUDE_MODEL:-}}"
+  local model_args=(); [ -n "$model" ] && model_args=(--model "$model")
   log "Invoking agent ($CLAUDE_BIN) to write the release-impact report..."
-  printf '%s\n' "$prompt" \
-    | "$CLAUDE_BIN" --print --dangerously-skip-permissions ${model_args[@]+"${model_args[@]}"} \
-        >"$AGENT_REPORT_DIR/impact.log" 2>&1
+  run_agent_retrying "$AGENT_REPORT_DIR/impact" "" ${model_args[@]+"${model_args[@]}"} <<<"$prompt"
 }
+
+# --- refuse a checkout with local changes ----------------------------------
+# Every merge is committed with `git add -A`, and a failed agent attempt is
+# rolled back with `reset --hard` + `clean`. On a checkout with local work —
+# tracked edits, or untracked files the agent could stage — the first would
+# sweep that work into a merge commit and the second would destroy it. CI's
+# checkout is always clean; a local run must start from one too.
+if [ -n "$(git status --porcelain)" ]; then
+  echo "run-sync.sh: the checkout has local changes — commit or stash them first:" >&2
+  git status --short >&2
+  exit 2
+fi
+
+# An AGENT_TIMEOUT longer than the whole merge step leaves no room for even
+# one call: every conflicting tag would stop as "out of time". Say why, up
+# front, rather than leave that to be worked out from the report.
+if [ -n "${RUN_DEADLINE:-}" ] && ! time_for_a_call; then
+  echo "::warning::AGENT_TIMEOUT ($AGENT_TIMEOUT) is longer than the merge step has left ($(human_duration $(( RUN_DEADLINE - $(date +%s) )))): no agent call can start. Lower BSC_SYNC_AGENT_TIMEOUT." >&2
+fi
 
 # --- main loop --------------------------------------------------------------
 aborted=false
@@ -128,6 +217,7 @@ for tag in "${TAGS[@]}"; do
   fi
 
   log "Merging $tag ..."
+  pre_merge_head="$(git rev-parse HEAD)"
   if git merge --no-ff --no-edit "$tag" >/dev/null 2>"$AGENT_REPORT_DIR/merge-$tag.err"; then
     log "$tag merged cleanly."
     ROWS+=("| \`$tag\` | ✅ clean | 0 | merged without conflicts |")
@@ -143,6 +233,7 @@ for tag in "${TAGS[@]}"; do
     ROWS+=("| \`$tag\` | ❌ unrecoverable | — | merge failed to start; see merge-$tag.err |")
     NOTES+=("**$tag** failed to merge (unrecoverable). Remaining tags were not attempted.")
     n_failed=$((n_failed+1))
+    stop_reason="$tag could not be merged at all (unrecoverable; see merge-$tag.err)"
     aborted=true
     continue
   fi
@@ -155,7 +246,23 @@ for tag in "${TAGS[@]}"; do
     git merge --abort 2>/dev/null || true
     ROWS+=("| \`$tag\` | 🔴 conflicts (agent unavailable) | $conflict_count | no API key / agent; needs human merge |")
     NOTES+=("**$tag** has $conflict_count conflicted file(s) but no agent was available to resolve them. Remaining tags were not attempted.")
-    n_unresolved=$((n_unresolved+conflict_count))
+    # Not counted as 🔴 unresolved: that bucket means markers COMMITTED for a
+    # human to fix in the PR, whereas this tag was aborted and is not in it.
+    n_no_agent=$((n_no_agent+1))
+    stop_reason="$tag has $conflict_count conflicted file(s) and no agent was available to resolve them"
+    aborted=true
+    continue
+  fi
+
+  # Not enough time left for a full agent call before the step limit: stop
+  # cleanly now, with outputs written, rather than be killed mid-call by GitHub
+  # and lose every tag already merged (no report, no bundle, no push).
+  if ! time_for_a_call; then
+    warn "Not enough time left for an agent call on $tag before the step limit — stopping."
+    reset_to_pre_merge
+    ROWS+=("| \`$tag\` | ⏳ out of time | $conflict_count | not attempted: less than one agent call left before the step limit |")
+    NOTES+=("**$tag** was not attempted: the run had less time left than one agent call (\`AGENT_TIMEOUT\`) before the merge step's limit. Remaining tags were skipped; re-run to continue.")
+    stop_reason="the merge step ran out of time before $tag (less than one agent call left)"
     aborted=true
     continue
   fi
@@ -169,13 +276,16 @@ for tag in "${TAGS[@]}"; do
     # tree here would look like a rosy "resolved" result (the real bug behind
     # the misleading green Slack message). Do not commit, do not attempt
     # further tags.
-    err_line="$(tail -n 1 "$AGENT_REPORT_DIR/agent-$tag.log" 2>/dev/null | tr -d '\r' | cut -c1-200)"
+    # Already one line, control characters stripped, 200 chars (agent-lib.sh).
+    err_line="$AGENT_ERROR"
     warn "Agent invocation FAILED for $tag — aborting run (see agent-$tag.log)."
-    git merge --abort 2>/dev/null || true
+    reset_to_pre_merge
     ROWS+=("| \`$tag\` | 🛑 agent error | $conflict_count | agent failed to run — NOT resolved; see agent-$tag.log |")
     NOTES+=("**$tag** — the resolution agent **failed to run** (\`${err_line:-see agent-$tag.log}\`). Its $conflict_count conflict(s) were not resolved and the tag was **not committed**. Remaining tags were skipped. Re-run once the agent is available again.")
     n_agent_error=$((n_agent_error+1))
     errored_tags+=("$tag")
+    [ -z "$agent_error_msg" ] && agent_error_msg="$err_line"
+    stop_reason="the conflict-resolution agent failed on $tag"
     agent_hard_error=true
     aborted=true
     continue
@@ -318,9 +428,11 @@ fi
     echo "> Those tag(s) and any after them were **not** synced. Re-run once the"
     echo "> agent is available; only the tags listed as synced below were committed."
     echo
-  elif [ "$n_failed" -gt 0 ]; then
-    echo "> ⚠️ **This sync did not complete** — one or more tags could not be merged."
-    echo "> See the table below; remaining tags were not attempted."
+  elif [ "$aborted" = true ]; then
+    # Unrecoverable merge, or conflicts with no agent: the PR (if any) holds
+    # only the tags listed as synced, so say it is partial up front.
+    echo "> ⚠️ **This sync did not complete — this PR is partial.** It stopped because ${stop_reason}."
+    echo "> See the table below; that tag and any after it are **not** in this PR."
     echo
   fi
   echo "Attempted tags (in order): $(printf '\`%s\` ' "${TAGS[@]}")"
@@ -329,13 +441,13 @@ fi
   echo "|-----|--------|-----------|--------|"
   for r in "${ROWS[@]}"; do echo "$r"; done
   echo
-  echo "**Totals:** 🟢 $n_high high-confidence · 🟡 $n_low needs-review · ❔ $n_unverified unverified · 🔴 $n_unresolved unresolved · ✅ $n_clean clean · 🛑 $n_agent_error agent-errored · ❌ $n_failed unrecoverable · ⏭️ $n_skipped not attempted"
+  echo "**Totals:** 🟢 $n_high high-confidence · 🟡 $n_low needs-review · ❔ $n_unverified unverified · 🔴 $n_unresolved unresolved · ✅ $n_clean clean · 🛑 $n_agent_error agent-errored · ⛔ $n_no_agent blocked (no agent) · ❌ $n_failed unrecoverable · ⏭️ $n_skipped not attempted"
   echo
   if [ -n "$version_note" ]; then
     echo "$version_note"
     echo
   fi
-  if [ "$n_low" -gt 0 ] || [ "$n_unresolved" -gt 0 ] || [ "$n_agent_error" -gt 0 ] || [ "$n_failed" -gt 0 ] || [ "$n_unverified" -gt 0 ]; then
+  if [ "$n_low" -gt 0 ] || [ "$n_unresolved" -gt 0 ] || [ "$aborted" = true ] || [ "$n_unverified" -gt 0 ]; then
     echo "### Items needing human attention"
     echo
     if [ "$n_low" -gt 0 ]; then
@@ -344,7 +456,7 @@ fi
     for note in "${NOTES[@]}"; do echo "- $note"; done
     echo
   fi
-  echo "_Per-tag agent logs and JSON reports are attached to the workflow run as the \`bsc-sync-agent-logs\` artifact._"
+  echo "_Per-tag agent logs and JSON reports are attached to the workflow run as the \`${ARTIFACT_NAME:-bsc-sync-agent-logs}\` artifact._"
 } > "$REPORT_MD"
 
 # --- release-impact report (prepended, so it leads the PR body) -------------
@@ -355,7 +467,11 @@ if [ "${#synced_tags[@]}" -gt 0 ]; then
   rm -f "$impact_md"
   # Skip the impact agent if the agent already hard-errored this run — it would
   # just fail again with the same API error.
-  if agent_available && [ "$agent_hard_error" != true ]; then
+  if agent_available && [ "$agent_hard_error" != true ] \
+     && ! AGENT_TIMEOUT="$IMPACT_TIMEOUT" time_for_a_call; then
+    warn "Not enough time left for the release-impact report before the step limit — skipping it."
+    impact_skipped_for_time=true
+  elif agent_available && [ "$agent_hard_error" != true ]; then
     if ! invoke_impact_agent "$base_commit" "${synced_tags[*]}" "$impact_md"; then
       warn "Release-impact agent invocation failed (see impact.log)."
     fi
@@ -366,7 +482,8 @@ if [ "${#synced_tags[@]}" -gt 0 ]; then
   else
     # Be honest in the report when the summary could not be produced.
     note="_Release-impact summary not generated"
-    if [ "$agent_hard_error" = true ]; then note="$note (skipped — agent errored during the sync)."
+    if [ "${impact_skipped_for_time:-false}" = true ]; then note="$note (skipped — no time left before the merge step's limit)."
+    elif [ "$agent_hard_error" = true ]; then note="$note (skipped — agent errored during the sync)."
     elif agent_available; then note="$note (agent produced no output — see impact.log)."
     else note="$note (agent unavailable: no API key)."; fi
     note="$note Review the diff manually._"
@@ -374,16 +491,49 @@ if [ "${#synced_tags[@]}" -gt 0 ]; then
   fi
 fi
 
+# What the agent cost, after every call including the impact report. One sync
+# spent the whole monthly budget with nothing showing it coming (COR-381).
+# The total comes from calls.tsv (cost-summary.sh), so it includes the
+# preflight and every retry; the per-call breakdown is in the run summary.
+cost_line="$("$SCRIPT_DIR/cost-summary.sh" --total "$AGENT_REPORT_DIR" || true)"
+if [ -n "$cost_line" ]; then
+  printf '\n**Agent cost** (all agent calls, retries included): %s%s.\n' "$cost_line" \
+    "${RUN_URL:+ — per-call breakdown in the [run summary](${RUN_URL})}" >> "$REPORT_MD"
+fi
+
 # Decide the highest-priority review state for the Slack message.
 review_state="clean"
 if [ "$n_low" -gt 0 ] || [ "$n_unverified" -gt 0 ]; then review_state="needs-review"; fi
-if [ "$n_unresolved" -gt 0 ] || [ "$n_failed" -gt 0 ]; then review_state="needs-human"; fi
+if [ "$n_unresolved" -gt 0 ] || [ "$aborted" = true ]; then review_state="needs-human"; fi
 if [ "$agent_hard_error" = true ]; then review_state="agent-error"; fi
+
+newest_synced=""; bump_level=""
+if [ "${#synced_tags[@]}" -gt 0 ]; then
+  newest_synced="$("$SCRIPT_DIR/newest-tag.sh" "${synced_tags[@]}")"
+  [ -n "$from_tag" ] && bump_level="$("$SCRIPT_DIR/bump-level.sh" "$from_tag" "$newest_synced")"
+fi
+
+# Tags handed to this run that did not make it into a commit, in order. This,
+# not any one counter, is what makes a sync partial: an unrecoverable merge or a
+# no-agent abort leaves agent_error=0, and a later partial PR used to read as a
+# clean "merged, review & merge" sync (COR-380 review).
+not_synced=()
+for t in "${TAGS[@]}"; do
+  case " ${synced_tags[*]:-} " in *" $t "*) ;; *) not_synced+=("$t") ;; esac
+done
 
 {
   echo "synced_count=${#synced_tags[@]}"
   echo "synced_tags=${synced_tags[*]:-}"
   echo "last_committed=${last_committed}"
+  # The size of what this run merged, computed ONCE here for the PR, Slack and
+  # Linear. From the newest tag actually merged — not the last one processed
+  # (an explicit list in the wrong order would size v1.7.8 -> v1.7.9 "patch"
+  # after merging v1.8.1), and not the newest detected (a partial run may not
+  # contain it).
+  echo "from_tag=${from_tag}"
+  echo "newest_synced=${newest_synced}"
+  echo "bump_level=${bump_level}"
   echo "clean=$n_clean"
   echo "high=$n_high"
   echo "low=$n_low"
@@ -392,6 +542,15 @@ if [ "$agent_hard_error" = true ]; then review_state="agent-error"; fi
   echo "failed=$n_failed"
   echo "agent_error=$n_agent_error"
   echo "errored_tags=${errored_tags[*]:-}"
+  # Single line by construction (agent-lib.sh: first line, control characters
+  # stripped, 200 chars): this file is appended to GITHUB_ENV, where a newline
+  # would start a bogus variable.
+  echo "agent_error_msg=${agent_error_msg}"
+  # agent_calls / agent_cost_usd / agent_cost_unknown_calls, from calls.tsv.
+  "$SCRIPT_DIR/cost-summary.sh" --env "$AGENT_REPORT_DIR" || true
+  echo "not_synced_tags=${not_synced[*]:-}"
+  echo "incomplete=$([ "${#not_synced[@]}" -gt 0 ] && echo true || echo false)"
+  echo "stop_reason=${stop_reason}"
   echo "skipped=$n_skipped"
   echo "review_state=$review_state"
   echo "new_version=${new_version}"

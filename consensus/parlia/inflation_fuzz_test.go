@@ -10,7 +10,7 @@ import (
 
 // COR-211: fuzz the Dragon8 / Dragon8Fix inflation arithmetic (CLAUDE.md §2).
 //
-// getInflationPct, getNewSupplyForBlock and getNewSupplyForBlockDragon8Fix mint
+// getInflationPct, legacySupplyForBlock and getNewSupplyForBlockDragon8Fix mint
 // CHZ on every block. Attacker control over their inputs is low (header.Time is
 // bounded by the future-block check and forkTs comes from the chain config), but
 // the arithmetic goes through float64, an int64 conversion, a uint64 subtraction
@@ -23,7 +23,7 @@ const (
 	// inflationYearSecs mirrors yearInSecs in getNewSupplyForBlockDragon8Fix and
 	// the 1/31536000 factor in getInflationPct.
 	inflationYearSecs = uint64(31536000)
-	// inflationBlocksPerYear mirrors the 10512000 divisor in getNewSupplyForBlock
+	// inflationBlocksPerYear mirrors the 10512000 divisor in legacySupplyForBlock
 	// (one block every 3 seconds for a year).
 	inflationBlocksPerYear = int64(10512000)
 
@@ -48,8 +48,9 @@ const (
 	// (dragon8Time 1714381800 -> dragon8FixTime 1717582793) on the two
 	// architectures gives a different inflationPct for ~14% of blocks, and the
 	// legacy branch feeds that value both into the coinbase mint and into the
-	// Tokenomics deposit() calldata. Tracked as COR-223; do not relax this pin to
-	// paper over it.
+	// Tokenomics deposit() calldata. Since COR-317 (which COR-223 duplicates) import
+	// takes the block's value within a float-drift tolerance (dragon8Fork.go); this
+	// pin stays exact regardless, so do not relax it.
 	inflationPctTop = "8796119235579780096"
 	// inflationFloorAfterSecs is the last secondsPassed value that still uses the
 	// decay formula. getInflationPct computes year = secondsPassed/yearSecs + 1 and
@@ -185,12 +186,9 @@ func FuzzInflation(f *testing.F) {
 		// yields the wrapped-argument result and this test asserts exactly that.
 		secondsPassed := currentTs - forkTs
 		pct := getInflationPct(secondsPassed)
-		blockAmount, pctFromSupply := getNewSupplyForBlock(forkTs, currentTs, lastSupply)
+		blockAmount := legacySupplyForBlock(lastSupply, pct)
 		fixPct, fixSupply, fixAmount := getNewSupplyForBlockDragon8Fix(forkTs, currentTs)
 		if currentTs < forkTs {
-			if pctFromSupply.Cmp(pct) != 0 {
-				t.Fatalf("underflow forkTs=%d currentTs=%d: getNewSupplyForBlock pct %s != getInflationPct(wrapped %d) %s", forkTs, currentTs, pctFromSupply, secondsPassed, pct)
-			}
 			// For every realistic underflow (forkTs - currentTs far below 2^64 -
 			// 13y) the wrapped value is astronomically large, so the legacy
 			// schedule sits on the floor and the fixed schedule on row 13.
@@ -234,24 +232,24 @@ func FuzzInflation(f *testing.F) {
 			t.Fatalf("getInflationPct not monotonic: pct(%d) = %s > pct(%d) = %s", secondsPassed2, pct2, secondsPassed, pct)
 		}
 
-		// Property 3: getNewSupplyForBlock rounds down only. The nested integer
+		// Property 3: legacySupplyForBlock rounds down only. The nested integer
 		// divisions (1e18, 100, 10512000) compose to a single floor division, so
 		// blockAmount*blocks lands in (annual - blocks, annual] where
 		// annual = lastSupply * pct / 1e20.
 		if blockAmount.Sign() < 0 {
-			t.Fatalf("getNewSupplyForBlock(%d, %d, %s) blockAmount %s < 0", forkTs, currentTs, lastSupply, blockAmount)
+			t.Fatalf("legacySupplyForBlock(%d, %d, %s) blockAmount %s < 0", forkTs, currentTs, lastSupply, blockAmount)
 		}
 		annual := new(big.Int).Mul(lastSupply, pct)
 		annual.Div(annual, new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
 		minted := new(big.Int).Mul(blockAmount, blocksPerYear)
 		if minted.Cmp(annual) > 0 {
-			t.Fatalf("getNewSupplyForBlock(%d, %d, %s) rounds up: blockAmount*%d = %s > lastSupply*pct/1e20 = %s", forkTs, currentTs, lastSupply, inflationBlocksPerYear, minted, annual)
+			t.Fatalf("legacySupplyForBlock(%d, %d, %s) rounds up: blockAmount*%d = %s > lastSupply*pct/1e20 = %s", forkTs, currentTs, lastSupply, inflationBlocksPerYear, minted, annual)
 		}
 		if new(big.Int).Sub(annual, minted).Cmp(blocksPerYear) >= 0 {
-			t.Fatalf("getNewSupplyForBlock(%d, %d, %s) truncates more than one block: annual %s - minted %s >= %d", forkTs, currentTs, lastSupply, annual, minted, inflationBlocksPerYear)
+			t.Fatalf("legacySupplyForBlock(%d, %d, %s) truncates more than one block: annual %s - minted %s >= %d", forkTs, currentTs, lastSupply, annual, minted, inflationBlocksPerYear)
 		}
 		if lastSupply.Sign() == 0 && blockAmount.Sign() != 0 {
-			t.Fatalf("getNewSupplyForBlock with zero supply minted %s", blockAmount)
+			t.Fatalf("legacySupplyForBlock with zero supply minted %s", blockAmount)
 		}
 
 		// Property 4: getNewSupplyForBlockDragon8Fix always resolves to a row in

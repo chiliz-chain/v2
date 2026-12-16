@@ -131,14 +131,14 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // New constructs a new GraphQL service instance.
-func New(stack *node.Node, backend ethapi.Backend, filterSystem *filters.FilterSystem, rangeLimit bool, cors, vhosts []string) error {
+func New(stack *node.Node, backend ethapi.Backend, filterSystem *filters.FilterSystem, rangeLimit uint64, cors, vhosts []string) error {
 	_, err := newHandler(stack, backend, filterSystem, rangeLimit, cors, vhosts)
 	return err
 }
 
 // newHandler returns a new `http.Handler` that will answer GraphQL queries.
 // It additionally exports an interactive query browser on the / endpoint.
-func newHandler(stack *node.Node, backend ethapi.Backend, filterSystem *filters.FilterSystem, rangeLimit bool, cors, vhosts []string) (*handler, error) {
+func newHandler(stack *node.Node, backend ethapi.Backend, filterSystem *filters.FilterSystem, rangeLimit uint64, cors, vhosts []string) (*handler, error) {
 	q := Resolver{backend: backend, filterSystem: filterSystem, rangeLimit: rangeLimit}
 
 	s, err := graphql.ParseSchema(schema, &q, graphql.MaxDepth(maxQueryDepth))

@@ -1,19 +1,3 @@
-// Copyright 2026 The go-ethereum Authors
-// This file is part of the go-ethereum library.
-//
-// The go-ethereum library is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Lesser General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// The go-ethereum library is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-// GNU Lesser General Public License for more details.
-//
-// You should have received a copy of the GNU Lesser General Public License
-// along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
-
 // Package replay re-executes a single historical transaction offline, against the
 // pre-state it actually ran on, using the consensus rules compiled into this build.
 //
@@ -117,13 +101,22 @@ func (f *Fixture) Delta(r *Result) int64 { return int64(r.GasUsed) - int64(f.Exp
 // from the embedded genesis rather than restating it means a replay cannot drift away from
 // what the network actually runs.
 func ChainConfig(genesis string) (*params.ChainConfig, error) {
+	g, err := genesisFor(genesis)
+	if err != nil {
+		return nil, err
+	}
+	return g.Config, nil
+}
+
+// genesisFor maps a network name to its embedded genesis.
+func genesisFor(genesis string) (*core.Genesis, error) {
 	switch genesis {
 	case "chiliz", "mainnet":
-		return config.ChilizMainnetGenesisConfig.Config, nil
+		return config.ChilizMainnetGenesisConfig, nil
 	case "spicy":
-		return config.SpicyGenesisConfig.Config, nil
+		return config.SpicyGenesisConfig, nil
 	case "scoville":
-		return config.ScovilleGenesisConfig.Config, nil
+		return config.ScovilleGenesisConfig, nil
 	default:
 		return nil, fmt.Errorf("unknown genesis %q, want chiliz, spicy or scoville", genesis)
 	}
@@ -240,7 +233,7 @@ func (f *Fixture) Replay(getHash func(uint64) common.Hash) (*Result, error) {
 	if f.Tx.System {
 		return replaySystemTx(evm, statedb, chainConfig, header, msg)
 	}
-	result, err := core.ApplyMessage(evm, msg, new(core.GasPool).AddGas(tx.Gas()))
+	result, err := core.ApplyMessage(evm, msg, core.NewGasPool(tx.Gas()))
 	if err != nil {
 		return nil, fmt.Errorf("apply message: %w", err)
 	}
@@ -259,8 +252,11 @@ func replaySystemTx(evm *vm.EVM, statedb vm.StateDB, chainConfig *params.ChainCo
 	} else {
 		statedb.ClearAccessList()
 	}
-	_, returnGas, vmErr := evm.Call(msg.From, *msg.To, msg.Data, msg.GasLimit, uint256.MustFromBig(msg.Value))
-	return &Result{GasUsed: msg.GasLimit - returnGas, VMErr: vmErr}, nil
+	// Gas is a vm.GasBudget rather than a uint64 as of the v1.8.1 upstream sync;
+	// mirror parlia's applyMessage and take the usage from the returned budget.
+	gasBudget := vm.NewGasBudget(msg.GasLimit)
+	_, leftOverGas, vmErr := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, msg.Value)
+	return &Result{GasUsed: leftOverGas.Used(gasBudget), VMErr: vmErr}, nil
 }
 
 // PreState builds an in-memory state from a captured account set.

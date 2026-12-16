@@ -272,7 +272,7 @@ func (t *Transaction) GasPrice(ctx context.Context) hexutil.Big {
 		return hexutil.Big{}
 	}
 	switch tx.Type() {
-	case types.DynamicFeeTxType:
+	case types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType:
 		if block != nil {
 			if baseFee, _ := block.BaseFeePerGas(ctx); baseFee != nil {
 				// price = min(gasTipCap + baseFee, gasFeeCap)
@@ -575,6 +575,9 @@ func (t *Transaction) getLogs(ctx context.Context, hash common.Hash) (*[]*Log, e
 
 func (t *Transaction) Type(ctx context.Context) *hexutil.Uint64 {
 	tx, _ := t.resolve(ctx)
+	if tx == nil {
+		return nil
+	}
 	txType := hexutil.Uint64(tx.Type())
 	return &txType
 }
@@ -703,6 +706,9 @@ func (b *Block) resolveHeader(ctx context.Context) (*types.Header, error) {
 	b.header, err = b.r.backend.HeaderByNumberOrHash(ctx, *b.numberOrHash)
 	if err != nil {
 		return nil, err
+	}
+	if b.header == nil {
+		return nil, nil
 	}
 	if b.hash == (common.Hash{}) {
 		b.hash = b.header.Hash()
@@ -1099,6 +1105,18 @@ func (b *Block) ExcessBlobGas(ctx context.Context) (*hexutil.Uint64, error) {
 	return &ret, nil
 }
 
+func (b *Block) SlotNumber(ctx context.Context) (*hexutil.Uint64, error) {
+	header, err := b.resolveHeader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if header.SlotNumber == nil {
+		return nil, nil
+	}
+	ret := hexutil.Uint64(*header.SlotNumber)
+	return &ret, nil
+}
+
 // BlockFilterCriteria encapsulates criteria passed to a `logs` accessor inside
 // a block.
 type BlockFilterCriteria struct {
@@ -1291,9 +1309,11 @@ func (p *Pending) EstimateGas(ctx context.Context, args struct {
 type Resolver struct {
 	backend      ethapi.Backend
 	filterSystem *filters.FilterSystem
-	// rangeLimit, when true, caps `logs` range queries to maxFilterBlockRange
-	// blocks, mirroring the eth_getLogs behaviour gated by the --rangelimit flag.
-	rangeLimit bool
+	// rangeLimit caps `logs` range queries to that many blocks (0 = no cap),
+	// mirroring the eth_getLogs behaviour configured by --rpc.rangelimit. It was
+	// a bool before the v1.8.1 upstream sync, which replaced the on/off
+	// --rangelimit toggle with a numeric limit carried on the filter.
+	rangeLimit uint64
 }
 
 func (r *Resolver) Block(ctx context.Context, args struct {
@@ -1443,6 +1463,7 @@ func (r *Resolver) Logs(ctx context.Context, args struct{ Filter FilterCriteria 
 	}
 	// Construct the range filter, honouring the configured block-range limit so
 	// that GraphQL `logs` queries cannot bypass the cap enforced for eth_getLogs.
+	// Upstream passes a literal 0 here (no cap); Chiliz keeps the plumbed limit.
 	filter := r.filterSystem.NewRangeFilter(begin, end, addresses, topics, r.rangeLimit)
 	return runFilter(ctx, r, filter)
 }
@@ -1528,6 +1549,9 @@ func (s *SyncState) TxIndexRemainingBlocks() hexutil.Uint64 {
 }
 func (s *SyncState) StateIndexRemaining() hexutil.Uint64 {
 	return hexutil.Uint64(s.progress.StateIndexRemaining)
+}
+func (s *SyncState) TrienodeIndexRemaining() hexutil.Uint64 {
+	return hexutil.Uint64(s.progress.TrienodeIndexRemaining)
 }
 
 // Syncing returns false in case the node is currently not syncing with the network. It can be up-to-date or has not

@@ -7,7 +7,7 @@ on:
       - develop
 
   pull_request:
-    branches: 
+    branches:
       - master
       - develop
 
@@ -20,14 +20,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - name: Install Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go-version }}
+
+    - name: Let Go fetch the toolchain go.mod asks for
+      # setup-go@v6 exports GOTOOLCHAIN=local, which fails the build when go.mod needs a newer
+      # patch than the one cached on the runner. A workflow-level env: does not override that
+      # export; a later GITHUB_ENV write does. bash: on Windows, run: defaults to PowerShell.
+      shell: bash
+      run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
         
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
+      with:
+        # Chiliz: no submodules (upstream fetches them). With tests/testdata
+        # present, the legacy TestState/TestBlockchain suites run, and they
+        # fail against Chiliz's divergences (~1500 subtests on PR #112). They
+        # have never run in this job: before the v1.8.1 sync the genesis
+        # submodule's SSH clone failed and left testdata empty. Without
+        # submodules they self-skip, and only the execution-spec fixtures run,
+        # which ci.go downloads itself. Fetching them is a separate decision.
+        submodules: false
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v5
       with:
         # In order:
         # * Module download cache
@@ -50,5 +66,8 @@ jobs:
         ANDROID_HOME: "" # Skip android test
       run: |
         go mod download
-        cd tests && bash -x run-evm-tests.sh
+        # ci.go downloads the pinned fixtures (build/checksums.txt) and runs the
+        # suite — no shell wrapper or source patch. Non-short so fixtures download;
+        # -timeout 1h because full statetests exceed ci.go's 10m default.
+        go run build/ci.go test -timeout 1h ./tests/
         

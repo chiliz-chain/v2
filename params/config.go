@@ -257,6 +257,7 @@ var (
 		OsakaTime:           newUint64(1777343400), // 2026-04-28 02:30:00 AM UTC
 		MendelTime:          newUint64(1777343400), // 2026-04-28 02:30:00 AM UTC
 		PasteurTime:         newUint64(1787625000), // 2026-08-25 02:30:00 AM UTC
+		JennerTime:          newUint64(1796697000), // 2026-12-08 02:30:00 AM UTC
 		BPO1Time:            nil,                   // will be skipped in BSC
 		BPO2Time:            nil,                   // will be skipped in BSC
 		AmsterdamTime:       nil,
@@ -311,6 +312,7 @@ var (
 		OsakaTime:           newUint64(1774319400), // 2026-03-24 02:30:00 AM UTC
 		MendelTime:          newUint64(1774319400), // 2026-03-24 02:30:00 AM UTC
 		PasteurTime:         newUint64(1784601000), // 2026-07-21 02:30:00 AM UTC
+		JennerTime:          newUint64(1793241000), // 2026-10-29 02:30:00 AM UTC
 		BPO1Time:            nil,                   // will be skipped in BSC
 		BPO2Time:            nil,                   // will be skipped in BSC
 		AmsterdamTime:       nil,
@@ -367,6 +369,7 @@ var (
 		OsakaTime:     nil,
 		MendelTime:    nil,
 		PasteurTime:   nil,
+		JennerTime:    nil,
 		BPO1Time:      nil, // will be skipped in BSC
 		BPO2Time:      nil, // will be skipped in BSC
 		AmsterdamTime: nil,
@@ -442,7 +445,7 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
-		VerkleTime:              nil,
+		UBTTime:                 nil,
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
 	}
@@ -498,7 +501,7 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
-		VerkleTime:              nil,
+		UBTTime:                 nil,
 		TerminalTotalDifficulty: big.NewInt(math.MaxInt64),
 		Ethash:                  nil,
 		Clique:                  &CliqueConfig{Period: 0, Epoch: 30000},
@@ -528,7 +531,7 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
-		VerkleTime:              nil,
+		UBTTime:                 nil,
 		TerminalTotalDifficulty: big.NewInt(math.MaxInt64),
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
@@ -558,7 +561,7 @@ var (
 		CancunTime:              newUint64(0),
 		PragueTime:              newUint64(0),
 		OsakaTime:               newUint64(0),
-		VerkleTime:              nil,
+		UBTTime:                 nil,
 		TerminalTotalDifficulty: big.NewInt(0),
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
@@ -593,7 +596,7 @@ var (
 		CancunTime:              nil,
 		PragueTime:              nil,
 		OsakaTime:               nil,
-		VerkleTime:              nil,
+		UBTTime:                 nil,
 		TerminalTotalDifficulty: big.NewInt(math.MaxInt64),
 		Ethash:                  new(EthashConfig),
 		Clique:                  nil,
@@ -710,17 +713,27 @@ type ChainConfig struct {
 	MergeNetsplitBlock  *big.Int `json:"mergeNetsplitBlock,omitempty"`  // Virtual fork after The Merge to use as a network splitter
 
 	// Chiliz V2 forks
-	RuntimeUpgradeBlock     *big.Int `json:"runtimeUpgradeBlock,omitempty"`
-	DeployOriginBlock       *big.Int `json:"deployOriginBlock,omitempty"`
-	DeploymentHookFixBlock  *big.Int `json:"deploymentHookFixBlock,omitempty"`
-	DeployerFactoryBlock    *big.Int `json:"deployerFactoryBlock,omitempty"`
-	Dragon8Time             *uint64  `json:"dragon8Time,omitempty"`
-	Dragon8FixTime          *uint64  `json:"dragon8FixTime,omitempty"`
-	Snake8Time              *uint64  `json:"snake8Time,omitempty"`
-	Snake8FixTime           *uint64  `json:"snake8FixTime,omitempty"`
-	Pepper8Time             *uint64  `json:"pepper8Time,omitempty"`
-	Pipe8Time               *uint64  `json:"pipe8Time,omitempty"`
-	DeployerProxySunsetTime *uint64  `json:"deployerProxySunsetTime,omitempty"`
+	RuntimeUpgradeBlock    *big.Int `json:"runtimeUpgradeBlock,omitempty"`
+	DeployOriginBlock      *big.Int `json:"deployOriginBlock,omitempty"`
+	DeploymentHookFixBlock *big.Int `json:"deploymentHookFixBlock,omitempty"`
+	DeployerFactoryBlock   *big.Int `json:"deployerFactoryBlock,omitempty"`
+	Dragon8Time            *uint64  `json:"dragon8Time,omitempty"`
+	Dragon8FixTime         *uint64  `json:"dragon8FixTime,omitempty"`
+	// Dragon8FixActivation, when set, is the timestamp at which the chain
+	// actually switched to the Dragon8Fix table; Dragon8FixTime stays the epoch
+	// the table's years count from. The two differ only on Spicy (COR-257):
+	// activation at block 14,670,432, while dragon8FixTime keeps the abandoned
+	// 14,670,010 target because it anchors the yearly rollovers (25,167,796,
+	// 35,671,734) and is part of the fork ID.
+	// The name must not end in "Time" or "Block": core/forkid reflects every
+	// such field into the fork ID, and this one must stay out of it.
+	Dragon8FixActivation    *uint64 `json:"dragon8FixActivation,omitempty"`
+	Snake8Time              *uint64 `json:"snake8Time,omitempty"`
+	Snake8FixTime           *uint64 `json:"snake8FixTime,omitempty"`
+	Pepper8Time             *uint64 `json:"pepper8Time,omitempty"`
+	Pipe8Time               *uint64 `json:"pipe8Time,omitempty"`
+	DeployerProxySunsetTime *uint64 `json:"deployerProxySunsetTime,omitempty"`
+	NativeTransferEventTime *uint64 `json:"nativeTransferEventTime,omitempty"`
 
 	ShanghaiTime   *uint64 `json:"shanghaiTime,omitempty"`   // Shanghai switch time (nil = no fork, 0 = already on shanghai)
 	KeplerTime     *uint64 `json:"keplerTime,omitempty"`     // Kepler switch time (nil = no fork, 0 = already activated)
@@ -738,13 +751,14 @@ type ChainConfig struct {
 	OsakaTime      *uint64 `json:"osakaTime,omitempty"`      // Osaka switch time (nil = no fork, 0 = already on osaka)
 	MendelTime     *uint64 `json:"mendelTime,omitempty"`     // Mendel switch time (nil = no fork, 0 = already on mendel)
 	PasteurTime    *uint64 `json:"pasteurTime,omitempty"`    // Pasteur switch time (nil = no fork, 0 = already on pasteur)
+	JennerTime     *uint64 `json:"jennerTime,omitempty"`     // Jenner switch time (nil = no fork, 0 = already on jenner)
 	BPO1Time       *uint64 `json:"bpo1Time,omitempty"`       // BPO1 switch time (nil = no fork, 0 = already on bpo1)
 	BPO2Time       *uint64 `json:"bpo2Time,omitempty"`       // BPO2 switch time (nil = no fork, 0 = already on bpo2)
 	BPO3Time       *uint64 `json:"bpo3Time,omitempty"`       // BPO3 switch time (nil = no fork, 0 = already on bpo3)
 	BPO4Time       *uint64 `json:"bpo4Time,omitempty"`       // BPO4 switch time (nil = no fork, 0 = already on bpo4)
 	BPO5Time       *uint64 `json:"bpo5Time,omitempty"`       // BPO5 switch time (nil = no fork, 0 = already on bpo5)
 	AmsterdamTime  *uint64 `json:"amsterdamTime,omitempty"`  // Amsterdam switch time (nil = no fork, 0 = already on amsterdam)
-	VerkleTime     *uint64 `json:"verkleTime,omitempty"`     // Verkle switch time (nil = no fork, 0 = already on verkle)
+	UBTTime        *uint64 `json:"ubtTime,omitempty"`        // UBT switch time (nil = no fork, 0 = already on UBT)
 
 	// TerminalTotalDifficulty is the amount of total difficulty reached by
 	// the network that triggers the consensus upgrade.
@@ -755,18 +769,18 @@ type ChainConfig struct {
 
 	DepositContractAddress common.Address `json:"depositContractAddress,omitempty"`
 
-	// EnableVerkleAtGenesis is a flag that specifies whether the network uses
+	// EnableUBTAtGenesis is a flag that specifies whether the network uses
 	// the Verkle tree starting from the genesis block. If set to true, the
-	// genesis state will be committed using the Verkle tree, eliminating the
-	// need for any Verkle transition later.
+	// genesis state will be committed using the Binary tree, eliminating the
+	// need for any Binary transition later.
 	//
-	// This is a temporary flag only for verkle devnet testing, where verkle is
+	// This is a temporary flag only for binary devnet testing, where binary is
 	// activated at genesis, and the configured activation date has already passed.
 	//
-	// In production networks (mainnet and public testnets), verkle activation
+	// In production networks (mainnet and public testnets), binary activation
 	// always occurs after the genesis block, making this flag irrelevant in
 	// those cases.
-	EnableVerkleAtGenesis bool `json:"enableVerkleAtGenesis,omitempty"`
+	EnableUBTAtGenesis bool `json:"enableUBTAtGenesis,omitempty"`
 
 	RamanujanBlock  *big.Int `json:"ramanujanBlock,omitempty"`  // ramanujanBlock switch block (nil = no fork, 0 = already activated)
 	NielsBlock      *big.Int `json:"nielsBlock,omitempty"`      // nielsBlock switch block (nil = no fork, 0 = already activated)
@@ -877,6 +891,11 @@ func (c *ChainConfig) String() string {
 		Dragon8FixTime = big.NewInt(0).SetUint64(*c.Dragon8FixTime)
 	}
 
+	var Dragon8FixActivation *big.Int
+	if c.Dragon8FixActivation != nil {
+		Dragon8FixActivation = big.NewInt(0).SetUint64(*c.Dragon8FixActivation)
+	}
+
 	var Snake8Time *big.Int
 	if c.Snake8Time != nil {
 		Snake8Time = big.NewInt(0).SetUint64(*c.Snake8Time)
@@ -900,6 +919,11 @@ func (c *ChainConfig) String() string {
 	var DeployerProxySunsetTime *big.Int
 	if c.DeployerProxySunsetTime != nil {
 		DeployerProxySunsetTime = big.NewInt(0).SetUint64(*c.DeployerProxySunsetTime)
+	}
+
+	var NativeTransferEventTime *big.Int
+	if c.NativeTransferEventTime != nil {
+		NativeTransferEventTime = big.NewInt(0).SetUint64(*c.NativeTransferEventTime)
 	}
 
 	var FeynmanTime *big.Int
@@ -972,6 +996,11 @@ func (c *ChainConfig) String() string {
 		PasteurTime = big.NewInt(0).SetUint64(*c.PasteurTime)
 	}
 
+	var JennerTime *big.Int
+	if c.JennerTime != nil {
+		JennerTime = big.NewInt(0).SetUint64(*c.JennerTime)
+	}
+
 	var BPO1Time *big.Int
 	if c.BPO1Time != nil {
 		BPO1Time = big.NewInt(0).SetUint64(*c.BPO1Time)
@@ -984,8 +1013,8 @@ func (c *ChainConfig) String() string {
 
 	return fmt.Sprintf("{ChainID: %v, Engine: %v, Homestead: %v DAO: %v DAOSupport: %v EIP150: %v EIP155: %v EIP158: %v Byzantium: %v Constantinople: %v Petersburg: %v Istanbul: %v, Muir Glacier: %v, Ramanujan: %v, Niels: %v, "+
 		"MirrorSync: %v, Bruno: %v, Berlin: %v, YOLO v3: %v, CatalystBlock: %v, London: %v, ArrowGlacier: %v, MergeFork:%v, Euler: %v, Gibbs: %v, Nano: %v, Moran: %v, Planck: %v,Luban: %v, Plato: %v, Hertz: %v, Hertzfix: %v, "+
-		"Dragon8Time: %v, Dragon8FixTime: %v, Snake8Time: %v, Snake8FixTime: %v, Pepper8Time: %v, Pipe8Time: %v, DeployerProxySunsetTime: %v, ShanghaiTime: %v, KeplerTime: %v, FeynmanTime: %v, FeynmanFixTime: %v, CancunTime: %v, HaberTime: %v, HaberFixTime: %v, BohrTime: %v, PascalTime: %v,"+
-		"PragueTime: %v, LorentzTime: %v, MaxwellTime: %v, FermiTime: %v, OsakaTime: %v, MendelTime: %v, PasteurTime: %v, BPO1Time: %v, BPO2Time: %v}",
+		"Dragon8Time: %v, Dragon8FixTime: %v, Dragon8FixActivation: %v, Snake8Time: %v, Snake8FixTime: %v, Pepper8Time: %v, Pipe8Time: %v, DeployerProxySunsetTime: %v, NativeTransferEventTime: %v, ShanghaiTime: %v, KeplerTime: %v, FeynmanTime: %v, FeynmanFixTime: %v, CancunTime: %v, HaberTime: %v, HaberFixTime: %v, BohrTime: %v, PascalTime: %v,"+
+		"PragueTime: %v, LorentzTime: %v, MaxwellTime: %v, FermiTime: %v, OsakaTime: %v, MendelTime: %v, PasteurTime: %v, JennerTime: %v, BPO1Time: %v, BPO2Time: %v}",
 		c.ChainID,
 		engine,
 		c.HomesteadBlock,
@@ -1020,11 +1049,13 @@ func (c *ChainConfig) String() string {
 		c.HertzfixBlock,
 		Dragon8Time,
 		Dragon8FixTime,
+		Dragon8FixActivation,
 		Snake8Time,
 		Snake8FixTime,
 		Pepper8Time,
 		Pipe8Time,
 		DeployerProxySunsetTime,
+		NativeTransferEventTime,
 		ShanghaiTime,
 		KeplerTime,
 		FeynmanTime,
@@ -1041,6 +1072,7 @@ func (c *ChainConfig) String() string {
 		OsakaTime,
 		MendelTime,
 		PasteurTime,
+		JennerTime,
 		BPO1Time,
 		BPO2Time,
 	)
@@ -1051,8 +1083,13 @@ func (c *ChainConfig) IsDragon8(time uint64) bool {
 	return isTimestampForked(c.Dragon8Time, time)
 }
 
-// IsDragon8Fix returns whether num is either equal to the dragon8 fix block or greater.
+// IsDragon8Fix returns whether time is at or after the Dragon8Fix activation:
+// Dragon8FixActivation when set, Dragon8FixTime otherwise (COR-257; see the
+// Dragon8FixActivation field).
 func (c *ChainConfig) IsDragon8Fix(time uint64) bool {
+	if c.Dragon8FixActivation != nil && time < *c.Dragon8FixActivation {
+		return false
+	}
 	return isTimestampForked(c.Dragon8FixTime, time)
 }
 
@@ -1084,6 +1121,12 @@ func (c *ChainConfig) IsDeployerProxySunsetTime(time uint64) bool {
 	return isTimestampForked(c.DeployerProxySunsetTime, time)
 }
 
+// IsNativeTransferEvent returns whether time is equal to or past the NativeTransferEvent fork timestamp.
+// NativeTransferEvent activates EIP-7708 native transfer logs on Chiliz before Amsterdam.
+func (c *ChainConfig) IsNativeTransferEvent(time uint64) bool {
+	return isTimestampForked(c.NativeTransferEventTime, time)
+}
+
 // BlobConfig specifies the target and max blobs per block for the associated fork.
 type BlobConfig struct {
 	Target         int    `json:"target"`
@@ -1104,13 +1147,13 @@ type BlobScheduleConfig struct {
 	Cancun    *BlobConfig `json:"cancun,omitempty"`
 	Prague    *BlobConfig `json:"prague,omitempty"`
 	Osaka     *BlobConfig `json:"osaka,omitempty"`
-	Verkle    *BlobConfig `json:"verkle,omitempty"`
 	BPO1      *BlobConfig `json:"bpo1,omitempty"`
 	BPO2      *BlobConfig `json:"bpo2,omitempty"`
 	BPO3      *BlobConfig `json:"bpo3,omitempty"`
 	BPO4      *BlobConfig `json:"bpo4,omitempty"`
 	BPO5      *BlobConfig `json:"bpo5,omitempty"`
 	Amsterdam *BlobConfig `json:"amsterdam,omitempty"`
+	UBT       *BlobConfig `json:"ubt,omitempty"`
 }
 
 // IsHomestead returns whether num is either equal to the homestead block or greater.
@@ -1555,6 +1598,27 @@ func (c *ChainConfig) IsOnPasteur(currentBlockNumber *big.Int, lastBlockTime uin
 	return !c.IsPasteur(lastBlockNumber, lastBlockTime) && c.IsPasteur(currentBlockNumber, currentBlockTime)
 }
 
+// IsJenner returns whether time is either equal to the Jenner fork time or
+// greater. Jenner (BEP-706) is BSC-only, so this is gated on IsInBSC() —
+// unlike IsPasteur/IsMendel/IsFermi, which have no such gate today. Those
+// are BSC-only in practice only because nothing sets their *Time field on
+// a non-Parlia config; for Jenner we make that guarantee explicit instead
+// of relying on convention, so a non-Parlia/non-BSC config can never
+// accidentally activate this BSC-only precompile even if some future code
+// path sets JennerTime on it.
+func (c *ChainConfig) IsJenner(num *big.Int, time uint64) bool {
+	return c.IsInBSC() && c.IsLondon(num) && isTimestampForked(c.JennerTime, time)
+}
+
+// IsOnJenner returns whether currentBlockTime is either equal to the Jenner fork time or greater firstly.
+func (c *ChainConfig) IsOnJenner(currentBlockNumber *big.Int, lastBlockTime uint64, currentBlockTime uint64) bool {
+	lastBlockNumber := new(big.Int)
+	if currentBlockNumber.Cmp(big.NewInt(1)) >= 0 {
+		lastBlockNumber.Sub(currentBlockNumber, big.NewInt(1))
+	}
+	return !c.IsJenner(lastBlockNumber, lastBlockTime) && c.IsJenner(currentBlockNumber, currentBlockTime)
+}
+
 // IsBPO1 returns whether time is either equal to the BPO1 fork time or greater.
 func (c *ChainConfig) IsBPO1(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.BPO1Time, time)
@@ -1585,12 +1649,12 @@ func (c *ChainConfig) IsAmsterdam(num *big.Int, time uint64) bool {
 	return c.IsLondon(num) && isTimestampForked(c.AmsterdamTime, time)
 }
 
-// IsVerkle returns whether time is either equal to the Verkle fork time or greater.
-func (c *ChainConfig) IsVerkle(num *big.Int, time uint64) bool {
-	return c.IsLondon(num) && isTimestampForked(c.VerkleTime, time)
+// IsUBT returns whether time is either equal to the Verkle fork time or greater.
+func (c *ChainConfig) IsUBT(num *big.Int, time uint64) bool {
+	return c.IsLondon(num) && isTimestampForked(c.UBTTime, time)
 }
 
-// IsVerkleGenesis checks whether the verkle fork is activated at the genesis block.
+// IsUBTGenesis checks whether the verkle fork is activated at the genesis block.
 //
 // Verkle mode is considered enabled if the verkle fork time is configured,
 // regardless of whether the local time has surpassed the fork activation time.
@@ -1600,13 +1664,13 @@ func (c *ChainConfig) IsVerkle(num *big.Int, time uint64) bool {
 // In production networks (mainnet and public testnets), verkle activation
 // always occurs after the genesis block, making this function irrelevant in
 // those cases.
-func (c *ChainConfig) IsVerkleGenesis() bool {
-	return c.EnableVerkleAtGenesis
+func (c *ChainConfig) IsUBTGenesis() bool {
+	return c.EnableUBTAtGenesis
 }
 
 // IsEIP4762 returns whether eip 4762 has been activated at given block.
 func (c *ChainConfig) IsEIP4762(num *big.Int, time uint64) bool {
-	return c.IsVerkle(num, time)
+	return c.IsUBT(num, time)
 }
 
 // CheckCompatible checks whether scheduled fork transitions have been imported
@@ -1637,6 +1701,16 @@ func (c *ChainConfig) CheckCompatible(newcfg *ChainConfig, height uint64, time u
 // CheckConfigForkOrder checks that we don't "skip" any forks, geth isn't pluggable enough
 // to guarantee that forks can be implemented in a different order than on official networks
 func (c *ChainConfig) CheckConfigForkOrder() error {
+	// Dragon8FixActivation only delays the table past its epoch (COR-257); an
+	// activation without an epoch, or before it, is a typo.
+	if c.Dragon8FixActivation != nil {
+		if c.Dragon8FixTime == nil {
+			return fmt.Errorf("invalid chain configuration: dragon8FixActivation %v set without dragon8FixTime", *c.Dragon8FixActivation)
+		}
+		if *c.Dragon8FixActivation < *c.Dragon8FixTime {
+			return fmt.Errorf("invalid chain configuration: dragon8FixActivation %v before dragon8FixTime %v", *c.Dragon8FixActivation, *c.Dragon8FixTime)
+		}
+	}
 	// skip checking for non-Parlia egine
 	if c.IsNotInBSC() {
 		return nil
@@ -1673,7 +1747,8 @@ func (c *ChainConfig) CheckConfigForkOrder() error {
 		{name: "osakaTime", timestamp: c.OsakaTime},
 		{name: "mendelTime", timestamp: c.MendelTime},
 		{name: "pasteurTime", timestamp: c.PasteurTime},
-		{name: "verkleTime", timestamp: c.VerkleTime, optional: true},
+		{name: "jennerTime", timestamp: c.JennerTime, optional: true},
+		{name: "ubtTime", timestamp: c.UBTTime, optional: true},
 		{name: "bpo1", timestamp: c.BPO1Time, optional: true},
 		{name: "bpo2", timestamp: c.BPO2Time, optional: true},
 		{name: "bpo3", timestamp: c.BPO3Time, optional: true},
@@ -1904,8 +1979,11 @@ func (c *ChainConfig) checkCompatible(newcfg *ChainConfig, headNumber *big.Int, 
 	if isForkTimestampIncompatible(c.PasteurTime, newcfg.PasteurTime, headTimestamp) {
 		return newTimestampCompatError("Pasteur fork timestamp", c.PasteurTime, newcfg.PasteurTime)
 	}
-	if isForkTimestampIncompatible(c.VerkleTime, newcfg.VerkleTime, headTimestamp) {
-		return newTimestampCompatError("Verkle fork timestamp", c.VerkleTime, newcfg.VerkleTime)
+	if isForkTimestampIncompatible(c.JennerTime, newcfg.JennerTime, headTimestamp) {
+		return newTimestampCompatError("Jenner fork timestamp", c.JennerTime, newcfg.JennerTime)
+	}
+	if isForkTimestampIncompatible(c.UBTTime, newcfg.UBTTime, headTimestamp) {
+		return newTimestampCompatError("UBT fork timestamp", c.UBTTime, newcfg.UBTTime)
 	}
 	if isForkTimestampIncompatible(c.BPO1Time, newcfg.BPO1Time, headTimestamp) {
 		return newTimestampCompatError("BPO1 fork timestamp", c.BPO1Time, newcfg.BPO1Time)
@@ -1957,6 +2035,10 @@ func (c *ChainConfig) LatestFork(time uint64) forks.Fork {
 		return forks.BPO2
 	case c.IsBPO1(london, time):
 		return forks.BPO1
+	// Jenner (BEP-706) is the BSC fork right after Pasteur, before the
+	// (far-future, upstream) BPO/Amsterdam forks.
+	case c.IsJenner(london, time):
+		return forks.Jenner
 	case c.IsPasteur(london, time):
 		return forks.Pasteur
 	case c.IsMendel(london, time):
@@ -1993,7 +2075,7 @@ func (c *ChainConfig) BlobConfig(fork forks.Fork) *BlobConfig {
 		return c.BlobScheduleConfig.BPO2
 	case forks.BPO1:
 		return c.BlobScheduleConfig.BPO1
-	case forks.Osaka:
+	case forks.Jenner, forks.Pasteur, forks.Mendel, forks.Osaka:
 		return c.BlobScheduleConfig.Osaka
 	case forks.Fermi, forks.Maxwell, forks.Lorentz, forks.Prague:
 		return c.BlobScheduleConfig.Prague
@@ -2046,6 +2128,8 @@ func (c *ChainConfig) Timestamp(fork forks.Fork) *uint64 {
 		return c.BPO2Time
 	case fork == forks.BPO1:
 		return c.BPO1Time
+	case fork == forks.Jenner:
+		return c.JennerTime
 	case fork == forks.Pasteur:
 		return c.PasteurTime
 	case fork == forks.Mendel:
@@ -2204,46 +2288,50 @@ func (err *ConfigCompatError) Error() string {
 // Rules is a one time interface meaning that it shouldn't be used in between transition
 // phases.
 type Rules struct {
-	ChainID                                                 *big.Int
 	IsHomestead, IsEIP150, IsEIP155, IsEIP158               bool
 	IsEIP2929, IsEIP4762                                    bool
 	IsByzantium, IsConstantinople, IsPetersburg, IsIstanbul bool
 	IsBerlin, IsLondon                                      bool
-	// features
-	HasRuntimeUpgrade                                         bool
-	HasDeployOrigin                                           bool
-	HasDeploymentHookFix                                      bool
-	DeployerFactory                                           bool
-	Dragon8                                                   bool
-	Dragon8Fix                                                bool
-	Snake8                                                    bool
-	Snake8Fix                                                 bool
-	DeployerProxySunset                                       bool
-	IsCayenne                                                 bool
-	IsMerge                                                   bool
-	IsNano                                                    bool
-	IsMoran                                                   bool
-	IsPlanck                                                  bool
-	IsLuban                                                   bool
-	IsPlato                                                   bool
-	IsHertz                                                   bool
-	IsHertzfix                                                bool
-	IsShanghai, IsKepler, IsFeynman, IsCancun, IsHaber        bool
-	IsBohr, IsPascal, IsPrague, IsLorentz, IsMaxwell, IsFermi bool
-	IsOsaka, IsMendel, IsAmsterdam, IsPasteur, IsVerkle       bool
+	// Chiliz features. IsVerkle is gone as of the v1.8.1 sync: upstream replaced
+	// verkle with the unified binary trie (IsUBT below) and nothing read the
+	// Rules field.
+	HasRuntimeUpgrade                                  bool
+	HasDeployOrigin                                    bool
+	HasDeploymentHookFix                               bool
+	DeployerFactory                                    bool
+	Dragon8                                            bool
+	Dragon8Fix                                         bool
+	Snake8                                             bool
+	Snake8Fix                                          bool
+	DeployerProxySunset                                bool
+	EthTransferLogs                                    bool
+	IsCayenne                                          bool
+	IsMerge                                            bool
+	IsNano                                             bool
+	IsMoran                                            bool
+	IsPlanck                                           bool
+	IsLuban                                            bool
+	IsPlato                                            bool
+	IsHertz                                            bool
+	IsHertzfix                                         bool
+	IsShanghai, IsKepler, IsFeynman, IsCancun, IsHaber bool
+	IsBohr, IsPascal, IsPrague, IsLorentz, IsMaxwell   bool
+	IsFermi, IsOsaka, IsMendel                         bool
+	IsPasteur, IsAmsterdam, IsUBT                      bool
+	IsJenner                                           bool
+	// IsInBSC is true when Parlia is configured (BSC chains). core/vm uses it to
+	// select the BSC precompile set (…ForBSC); non-BSC chains (e.g. the standard
+	// state / execution-spec tests) get the standard upstream set.
+	IsInBSC bool
 }
 
 // Rules ensures c's ChainID is not nil.
 func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules {
-	chainID := c.ChainID
-	if chainID == nil {
-		chainID = new(big.Int)
-	}
 	// disallow setting Merge out of order
 	isMerge = isMerge && c.IsLondon(num) // always false in BSC
-	isVerkle := isMerge && c.IsVerkle(num, timestamp)
+	isUBT := isMerge && c.IsUBT(num, timestamp)
+	isAmsterdam := (isMerge || c.IsInBSC()) && c.IsAmsterdam(num, timestamp)
 	return Rules{
-		ChainID:          new(big.Int).Set(chainID),
 		IsHomestead:      c.IsHomestead(num),
 		IsEIP150:         c.IsEIP150(num),
 		IsEIP155:         c.IsEIP155(num),
@@ -2253,7 +2341,7 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsPetersburg:     c.IsPetersburg(num),
 		IsIstanbul:       c.IsIstanbul(num),
 		IsBerlin:         c.IsBerlin(num),
-		IsEIP2929:        c.IsBerlin(num) && !isVerkle,
+		IsEIP2929:        c.IsBerlin(num) && !isUBT,
 		IsLondon:         c.IsLondon(num),
 		IsMerge:          isMerge,
 		IsNano:           c.IsNano(num),
@@ -2277,9 +2365,15 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsOsaka:          (isMerge || c.IsInBSC()) && c.IsOsaka(num, timestamp),
 		IsMendel:         c.IsMendel(num, timestamp),
 		IsPasteur:        c.IsPasteur(num, timestamp),
-		IsAmsterdam:      (isMerge || c.IsInBSC()) && c.IsAmsterdam(num, timestamp),
-		IsVerkle:         c.IsVerkle(num, timestamp),
-		// features
+		IsAmsterdam:      isAmsterdam,
+		// IsJenner needs no (isMerge || IsInBSC()) prefix: unlike Amsterdam etc.
+		// (fork names shared with upstream ethereum), Jenner is a BSC-only fork
+		// and IsJenner() itself embeds the IsInBSC() gate.
+		IsJenner:  c.IsJenner(num, timestamp),
+		IsUBT:     isUBT,
+		IsEIP4762: isUBT,
+		IsInBSC:   c.IsInBSC(),
+		// Chiliz features
 		HasRuntimeUpgrade:    isBlockForked(c.RuntimeUpgradeBlock, num),
 		HasDeployOrigin:      isBlockForked(c.DeployOriginBlock, num),
 		HasDeploymentHookFix: isBlockForked(c.DeploymentHookFixBlock, num),
@@ -2289,6 +2383,6 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		Snake8:               c.IsSnake8(timestamp),
 		Snake8Fix:            c.IsSnake8Fix(timestamp),
 		DeployerProxySunset:  c.IsDeployerProxySunsetTime(timestamp),
-		IsEIP4762:            isVerkle,
+		EthTransferLogs:      isAmsterdam || c.IsNativeTransferEvent(timestamp),
 	}
 }

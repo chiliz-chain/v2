@@ -57,7 +57,7 @@ func TestBuildSchema(t *testing.T) {
 	}
 	defer stack.Close()
 	// Make sure the schema can be parsed and matched up to the object model.
-	if _, err := newHandler(stack, nil, nil, false, []string{}, []string{}); err != nil {
+	if _, err := newHandler(stack, nil, nil, 0, []string{}, []string{}); err != nil {
 		t.Errorf("Could not construct GraphQL handler: %v", err)
 	}
 }
@@ -71,7 +71,7 @@ func TestGraphQLBlockSerialization(t *testing.T) {
 		GasLimit:   11500000,
 		Difficulty: big.NewInt(1048576),
 	}
-	newGQLService(t, stack, false, false, genesis, 10, func(i int, gen *core.BlockGen) {})
+	newGQLService(t, stack, false, 0, genesis, 10, func(i int, gen *core.BlockGen) {})
 	// start node
 	if err := stack.Start(); err != nil {
 		t.Fatalf("could not start node: %v", err)
@@ -203,7 +203,7 @@ func TestGraphQLBlockSerializationEIP2718(t *testing.T) {
 		BaseFee: big.NewInt(params.InitialBaseFee),
 	}
 	signer := types.LatestSigner(genesis.Config)
-	newGQLService(t, stack, false, false, genesis, 1, func(i int, gen *core.BlockGen) {
+	newGQLService(t, stack, false, 0, genesis, 1, func(i int, gen *core.BlockGen) {
 		gen.SetCoinbase(common.Address{1})
 		tx, _ := types.SignNewTx(key, signer, &types.LegacyTx{
 			Nonce:    uint64(0),
@@ -304,7 +304,7 @@ func TestGraphQLConcurrentResolvers(t *testing.T) {
 	defer stack.Close()
 
 	var tx *types.Transaction
-	handler, chain := newGQLService(t, stack, false, false, genesis, 1, func(i int, gen *core.BlockGen) {
+	handler, chain := newGQLService(t, stack, false, 0, genesis, 1, func(i int, gen *core.BlockGen) {
 		tx, _ = types.SignNewTx(key, signer, &types.LegacyTx{To: &dad, Gas: 100000, GasPrice: big.NewInt(params.InitialBaseFee)})
 		gen.AddTx(tx)
 		tx, _ = types.SignNewTx(key, signer, &types.LegacyTx{To: &dad, Nonce: 1, Gas: 100000, GasPrice: big.NewInt(params.InitialBaseFee)})
@@ -390,7 +390,7 @@ func TestWithdrawals(t *testing.T) {
 	)
 	defer stack.Close()
 
-	handler, _ := newGQLService(t, stack, true, false, genesis, 1, func(i int, gen *core.BlockGen) {
+	handler, _ := newGQLService(t, stack, true, 0, genesis, 1, func(i int, gen *core.BlockGen) {
 		tx, _ := types.SignNewTx(key, signer, &types.LegacyTx{To: &common.Address{}, Gas: 100000, GasPrice: big.NewInt(params.InitialBaseFee)})
 		gen.AddTx(tx)
 		gen.AddWithdrawal(&types.Withdrawal{
@@ -438,7 +438,7 @@ func TestGraphQLMaxDepth(t *testing.T) {
 	stack := createNode(t)
 	defer stack.Close()
 
-	h, err := newHandler(stack, nil, nil, false, []string{}, []string{})
+	h, err := newHandler(stack, nil, nil, 0, []string{}, []string{})
 	if err != nil {
 		t.Fatalf("could not create graphql service: %v", err)
 	}
@@ -467,9 +467,14 @@ func TestGraphQLMaxDepth(t *testing.T) {
 }
 
 // TestGraphQLLogsRangeLimit ensures the root `logs` query honours the configured
-// block-range limit: when --rangelimit is enabled, a range wider than
-// maxFilterBlockRange (5000) must be rejected just like eth_getLogs, and when it
-// is disabled the query is served unrestricted.
+// maxFilterBlockRangeTest mirrors ethconfig.Defaults.RangeLimit, the default
+// --rpc.rangelimit value. As of the v1.8.1 upstream sync the limit is a block
+// count rather than the on/off --rangelimit toggle it used to be; 0 disables it.
+const maxFilterBlockRangeTest = 5000
+
+// block-range limit: when --rpc.rangelimit is non-zero, a range wider than it
+// (5000 by default) must be rejected just like eth_getLogs, and when it is 0 the
+// query is served unrestricted.
 func TestGraphQLLogsRangeLimit(t *testing.T) {
 	genesis := func() *core.Genesis {
 		return &core.Genesis{
@@ -487,7 +492,7 @@ func TestGraphQLLogsRangeLimit(t *testing.T) {
 	t.Run("enabled rejects oversized range", func(t *testing.T) {
 		stack := createNode(t)
 		defer stack.Close()
-		handler, _ := newGQLService(t, stack, false, true, genesis(), 0, func(i int, gen *core.BlockGen) {})
+		handler, _ := newGQLService(t, stack, false, maxFilterBlockRangeTest, genesis(), 0, func(i int, gen *core.BlockGen) {})
 		if err := stack.Start(); err != nil {
 			t.Fatalf("could not start node: %v", err)
 		}
@@ -507,7 +512,7 @@ func TestGraphQLLogsRangeLimit(t *testing.T) {
 	t.Run("disabled does not apply range limit", func(t *testing.T) {
 		stack := createNode(t)
 		defer stack.Close()
-		handler, _ := newGQLService(t, stack, false, false, genesis(), 0, func(i int, gen *core.BlockGen) {})
+		handler, _ := newGQLService(t, stack, false, 0, genesis(), 0, func(i int, gen *core.BlockGen) {})
 		if err := stack.Start(); err != nil {
 			t.Fatalf("could not start node: %v", err)
 		}
@@ -540,7 +545,7 @@ func TestGraphQLBodyLimit(t *testing.T) {
 	// ever consulted. No blocks are generated (the genesis block is enough to
 	// resolve {block{number}}), which keeps the test independent of the shared
 	// params.AllEthashProtocolChanges global that other tests mutate.
-	handler, _ := newGQLService(t, stack, false, false, genesis, 0, func(i int, gen *core.BlockGen) {})
+	handler, _ := newGQLService(t, stack, false, 0, genesis, 0, func(i int, gen *core.BlockGen) {})
 	if err := stack.Start(); err != nil {
 		t.Fatalf("could not start node: %v", err)
 	}
@@ -598,7 +603,7 @@ func createNode(t *testing.T) *node.Node {
 	return stack
 }
 
-func newGQLService(t *testing.T, stack *node.Node, shanghai bool, rangeLimit bool, gspec *core.Genesis, genBlocks int, genfunc func(i int, gen *core.BlockGen)) (*handler, []*types.Block) {
+func newGQLService(t *testing.T, stack *node.Node, shanghai bool, rangeLimit uint64, gspec *core.Genesis, genBlocks int, genfunc func(i int, gen *core.BlockGen)) (*handler, []*types.Block) {
 	ethConf := &ethconfig.Config{
 		Genesis:        gspec,
 		NetworkId:      1337,

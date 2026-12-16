@@ -31,9 +31,12 @@ and fuzz seeds (COR-214 seeded a corpus that way). Blob retention divisors are a
 Chiliz forks on `ChainConfig` are block-based (`RuntimeUpgradeBlock`, `DeployOriginBlock`,
 `DeploymentHookFixBlock`, `DeployerFactoryBlock`) and timestamp-based (`Dragon8Time`,
 `Dragon8FixTime`, `Snake8Time`, `Snake8FixTime`, `Pepper8Time`, `Pipe8Time`,
-`DeployerProxySunsetTime`). A new fork field needs all of: the field, its `Is<Fork>()` helper, the
-flag on the `Rules` struct, and wiring in `Rules()`. Flag a partial addition — a rule flag that is
-declared but never set is silently always-false, which reads as "fork never activates".
+`DeployerProxySunsetTime`, `NativeTransferEventTime`). A new fork field needs all of: the field, its `Is<Fork>()`
+helper, the flag on the `Rules` struct, and wiring in `Rules()`. Flag a partial addition — a rule
+flag that is declared but never set is silently always-false, which reads as "fork never activates".
+`NativeTransferEvent` has no flag of its own: it feeds the derived `EthTransferLogs` flag (`IsAmsterdam ||
+IsNativeTransferEvent`), and the three EIP-7708 sites read only that flag. Flag an inline
+`IsAmsterdam || IsNativeTransferEvent` at a call site.
 
 ## Genesis and networks
 
@@ -44,6 +47,11 @@ declared but never set is silently always-false, which reads as "fork never acti
   asked for. This applies especially to new BSC hardforks arriving through an upstream sync: the
   fork fields belong in `params/config.go`, the activation does not belong in the genesis JSON.
 - Changing an existing, already-passed activation time rewrites history. Always a finding.
+  Spicy's `dragon8FixTime` is the sharpest case (COR-257): it is the Dragon8Fix table epoch and
+  part of Spicy's fork ID, while the real activation (1717585240) is the separate field
+  `dragon8FixActivation`, read by `ChainConfig.IsDragon8Fix()`. Flag any PR that "corrects" the
+  `dragon8FixTime` value, and any PR that renames `dragon8FixActivation` with a `Time`/`Block`
+  suffix: `core/forkid` reflects such fields into the fork ID.
 
 ## Version files
 

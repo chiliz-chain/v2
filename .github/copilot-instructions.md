@@ -74,8 +74,10 @@ was a fuzz seed) — not only under `params/`. Flag it wherever you see it.
 
 - Commits are conventional and scoped to a Linear issue: `fix(COR-193): …`, `ci(COR-243): …`.
   The PR title carries the same `COR-xxx`.
-- Any PR that will ship a release must bump the patch component in **both** `version/version.go`
-  and `params/version.go`, and the two must agree. The release tag has to equal the compiled-in
+- Any PR that will ship a release must bump at least the patch component in **both**
+  `version/version.go` and `params/version.go`, and the two must agree. A change to which blocks
+  are valid (e.g. COR-317's legacy Dragon8 import shim) bumps the minor instead; that is not a
+  finding. The release tag has to equal the compiled-in
   version. **A release-bound PR that touches neither file is the finding** — check for the omission,
   not only for a mismatch between the two.
 - Shell in `.github/scripts/` and workflow steps get real scrutiny — this is unattended

@@ -33,13 +33,15 @@
     "keplerTime": 1714381800,
     "dragon8Time": 1714381800,
     "dragon8FixTime": 1717582793,
-    "pepper8Time":1753191000,
+    "dragon8FixActivation": 1717585240,
+    "pepper8Time": 1753191000,
     "snake8Time": 1754991000,
     "cancunTime": 1779114600,
     "PragueTime": 1779116400,
     "PascalTime": 1779116400,
     "deployerProxySunsetTime": 1791446400,
     "snake8FixTime": 1791453600,
+    "nativeTransferEventTime": 1797498000,
     "parlia": {
       "period": 3,
       "epoch": 7200

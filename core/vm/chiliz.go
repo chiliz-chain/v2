@@ -42,7 +42,7 @@ func (evm *EVM) warmDeployerProxyOnHookDispatch(addr common.Address) {
 	evm.StateDB.AddAddressToAccessList(systemcontract.DeployerProxyContractAddress)
 }
 
-func applyChilizInvocationEvmHook(evm *EVM, addr common.Address, gas uint64) (leftOverGas uint64, err error) {
+func applyChilizInvocationEvmHook(evm *EVM, addr common.Address, gas GasBudget) (leftOverGas GasBudget, err error) {
 	if systemcontract.IsSystemContract(addr) {
 		return gas, nil
 	}
@@ -54,15 +54,18 @@ func applyChilizInvocationEvmHook(evm *EVM, addr common.Address, gas uint64) (le
 	// second root-level call (the hook fires inside an already-open Call frame).
 	evm.depth++
 	defer func() { evm.depth-- }()
-	// don't charge gas for this interceptor to let simple send be 21000 gas
-	_, _, err = evm.Call(evm.Context.Coinbase, systemcontract.DeployerProxyContractAddress, input, 1_000_000, uint256.MustFromBig(big.NewInt(0)))
+	// don't charge gas for this interceptor to let simple send be 21000 gas.
+	// The inner call gets its own fixed 1,000,000-gas budget (a plain uint64
+	// before the v1.8.1 sync introduced GasBudget) and the leftover is dropped,
+	// so the caller's `gas` is returned untouched.
+	_, _, err = evm.Call(evm.Context.Coinbase, systemcontract.DeployerProxyContractAddress, input, NewGasBudget(1_000_000), uint256.MustFromBig(big.NewInt(0)))
 	if err != nil {
 		return gas, ErrNotAllowed
 	}
 	return gas, nil
 }
 
-func applyChilizDeploymentEvmHook(evm *EVM, caller common.Address, addr common.Address, gas uint64) (leftOverGas uint64, err error) {
+func applyChilizDeploymentEvmHook(evm *EVM, caller common.Address, addr common.Address, gas GasBudget) (leftOverGas GasBudget, err error) {
 	if systemcontract.IsSystemContract(addr) {
 		return gas, nil
 	}

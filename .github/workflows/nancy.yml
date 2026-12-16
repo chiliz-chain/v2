@@ -28,12 +28,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - name: Check out code into the Go module directory
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Set up Go 1.x in order to write go.list file
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go-version }}
+
+    - name: Let Go fetch the toolchain go.mod asks for
+      # setup-go@v6 exports GOTOOLCHAIN=local, which fails the build when go.mod needs a newer
+      # patch than the one cached on the runner. A workflow-level env: does not override that
+      # export; a later GITHUB_ENV write does. bash: on Windows, run: defaults to PowerShell.
+      shell: bash
+      run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
     
     - name: Install Nancy
       if: ${{ env.NANCY_ENABLED == 'true' }}
