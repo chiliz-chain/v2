@@ -10,8 +10,10 @@ Chiliz versions independently of upstream: this client is `2.x.y`, unrelated to 
   in v1.7.x, so every sync tag conflicts here. `params/version.go` still carries mirrored
   `VersionMajor` / `VersionMinor` / `VersionPatch` constants.
 - **Both files must agree.** A diff that changes one and not the other is a finding.
-- **Any release-bound PR must bump the patch component** if the current compiled-in version already
-  has a published release tag. Releases are tagged bare `X.Y.Z`, the release workflow names the
+- **Any release-bound PR must bump at least the patch component** if the current compiled-in
+  version already has a published release tag. A change to which blocks are valid (e.g. COR-317's
+  legacy Dragon8 import shim, which accepts closed-history blocks a node used to reject) bumps the
+  minor instead; a minor bump with the patch reset to 0 is not a finding. Releases are tagged bare `X.Y.Z`, the release workflow names the
   release from the git tag, and the binary self-reports from these files — the tag must equal the
   compiled-in version. PR #65 shipped without the bump and needed a last-minute manual commit.
 - Upstream syncs get this bump automatically from `.github/scripts/bsc-sync/run-sync.sh`, which

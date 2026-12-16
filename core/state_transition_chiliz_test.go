@@ -36,15 +36,15 @@ func TestPreCheckChilizFeeExemption(t *testing.T) {
 		name     string
 		from     common.Address
 		to       *common.Address
-		gasPrice *big.Int
+		gasPrice *uint256.Int
 		exempt   bool
 	}{
-		{"system tx: coinbase -> system contract, zero price", coinbase, &sysTo, common.Big0, true},
-		{"pepper8 deposit: coinbase -> mint recipient, zero price", coinbase, &pepperTo, common.Big0, true},
-		{"not the coinbase", other, &sysTo, common.Big0, false},
-		{"not a system destination", coinbase, &userTo, common.Big0, false},
-		{"non-zero gas price", coinbase, &sysTo, big.NewInt(1), false},
-		{"contract creation", coinbase, nil, common.Big0, false},
+		{"system tx: coinbase -> system contract, zero price", coinbase, &sysTo, common.U2560, true},
+		{"pepper8 deposit: coinbase -> mint recipient, zero price", coinbase, &pepperTo, common.U2560, true},
+		{"not the coinbase", other, &sysTo, common.U2560, false},
+		{"not a system destination", coinbase, &userTo, common.U2560, false},
+		{"non-zero gas price", coinbase, &sysTo, uint256.NewInt(1), false},
+		{"contract creation", coinbase, nil, common.U2560, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			statedb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
@@ -70,14 +70,14 @@ func TestPreCheckChilizFeeExemption(t *testing.T) {
 			msg := &Message{
 				From:            tc.from,
 				To:              tc.to,
-				Value:           common.Big0,
+				Value:           common.U2560,
 				GasLimit:        100_000,
 				GasPrice:        tc.gasPrice,
-				GasFeeCap:       common.Big0,
-				GasTipCap:       common.Big0,
+				GasFeeCap:       common.U2560,
+				GasTipCap:       common.U2560,
 				SkipNonceChecks: true,
 			}
-			_, err = ApplyMessage(evm, msg, new(GasPool).AddGas(msg.GasLimit))
+			_, err = ApplyMessage(evm, msg, NewGasPool(msg.GasLimit))
 			gotFeeCapTooLow := errors.Is(err, ErrFeeCapTooLow)
 			if tc.exempt && gotFeeCapTooLow {
 				t.Fatalf("exempt message rejected with ErrFeeCapTooLow: %v", err)

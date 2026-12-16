@@ -43,7 +43,7 @@ import (
 // The neighbouring wave-one targets cover the pieces:
 //
 //	COR-211 inflation_fuzz_test.go      the pure arithmetic (getInflationPct,
-//	                                    getNewSupplyForBlock*, the golden schedule)
+//	                                    legacySupplyForBlock, the golden schedule)
 //	COR-216 fork_boundary_fuzz_test.go  IsPepper8Block / IsPipe8Block fire once
 //	COR-214 systemtx_fuzz_test.go       what counts as a system transaction
 //
@@ -1067,7 +1067,10 @@ func distExpect(cfg *params.ChainConfig, headerTime, parentTime uint64, supply *
 		e.mint.Add(e.mint, amount)
 		credit(systemcontract.TokenomicsContractAddress, amount)
 	case e.dragon8Slow:
-		amount, pct := getNewSupplyForBlock(*cfg.Dragon8Time, headerTime, supply)
+		// The float pct cannot be reproduced independently, but the integer
+		// half can, from golden literals rather than legacySupplyForBlock.
+		pct := getInflationPct(headerTime - *cfg.Dragon8Time)
+		amount := goldenLegacyAmount(supply, pct)
 		e.legacyPct, e.legacySupply = pct, supply
 		e.mint.Add(e.mint, amount)
 		credit(systemcontract.TokenomicsContractAddress, amount)

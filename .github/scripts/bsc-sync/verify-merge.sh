@@ -27,7 +27,11 @@
 set -uo pipefail
 
 REPORT_MD="${REPORT_MD:-bsc-sync-report.md}"
-SMOKE_PKGS="${SMOKE_PKGS:-./consensus/parlia/... ./core/vm/... ./params/...}"
+# CLAUDE.md's minimum smoke set, whole: ./config holds the embedded genesis
+# configs, and ./internal/replay runs TestReplayFixtures, the guard against a
+# merge that changes gas retroactively (the COR-193 class). Both were missing
+# until COR-384, so the sync never ran the replay test itself.
+SMOKE_PKGS="${SMOKE_PKGS:-./consensus/parlia/... ./core/vm/... ./params/... ./config/... ./internal/replay/...}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-20m}"
 SCRATCH_DIR="${SCRATCH_DIR:-$(dirname "$REPORT_MD")}"
 mkdir -p "$SCRATCH_DIR"
@@ -172,10 +176,10 @@ fi
       echo "🟢 Smoke set passed (\`$SMOKE_PKGS\`)."
     fi
     echo
-    echo "> Scope: this is the CLAUDE.md **minimum** smoke set — a build plus three packages. It does **not** exercise multi-node block production, which is where the COR-37 consensus regression lived. A merge touching \`Prepare\`/\`Seal\`/\`snapshot()\`/worker ordering still requires the multi-validator devnet run. Note also that this job checks out with \`submodules: false\`, so \`genesis/\` is empty and the genesis tooling (\`genesis/create-genesis.go\`, which imports \`common/systemcontract\` and \`triedb\`) is **not** covered by the build."
+    echo "> Scope: this is the CLAUDE.md **minimum** smoke set — a build plus \`consensus/parlia\`, \`core/vm\`, \`params\`, \`config\` and \`internal/replay\` (\`TestReplayFixtures\`). It does **not** exercise multi-node block production, which is where the COR-37 consensus regression lived. A merge touching \`Prepare\`/\`Seal\`/\`snapshot()\`/worker ordering still requires the multi-validator devnet run. Note also that this job checks out with \`submodules: false\`, so \`genesis/\` is empty and the genesis tooling (\`genesis/create-genesis.go\`, which imports \`common/systemcontract\` and \`triedb\`) is **not** covered by the build."
   fi
   echo
-  echo "_Raw output: \`verify-build.log\` / \`verify-test.log\` in the \`bsc-sync-agent-logs\` artifact._"
+  echo "_Raw output: \`verify-build.log\` / \`verify-test.log\` in the \`${ARTIFACT_NAME:-bsc-sync-agent-logs}\` artifact._"
 } >>"$REPORT_MD"
 
 # --- signal -----------------------------------------------------------------

@@ -141,31 +141,39 @@ func loadSnapshot(config *params.ParliaConfig, sigCache *lru.Cache[common.Hash, 
 	if err := json.Unmarshal(blob, snap); err != nil {
 		return nil, err
 	}
-	if snap.EpochLength == 0 { // no EpochLength field in old snapshots
-		snap.EpochLength = defaultEpochLength
+	snap.normaliseLoaded(config, sigCache, ethAPI, isSnake8Fork)
+	return snap, nil
+}
+
+// normaliseLoaded turns a freshly decoded snapshot into a cache entry: defaults for
+// fields old records lack, the Snake8 turn-length override, the caller's
+// IsSnake8Fork, and the engine-local handles. Every path that decodes a persisted
+// snapshot (loadSnapshot, and ImportSnapshot for replay fixtures) goes through it,
+// so the two cannot drift apart.
+func (s *Snapshot) normaliseLoaded(config *params.ParliaConfig, sigCache *lru.Cache[common.Hash, common.Address], ethAPI *ethapi.BlockChainAPI, isSnake8Fork bool) {
+	if s.EpochLength == 0 { // no EpochLength field in old snapshots
+		s.EpochLength = defaultEpochLength
 	}
-	if snap.BlockInterval == 0 { // no BlockInterval field in old snapshots
-		snap.BlockInterval = defaultBlockInterval
+	if s.BlockInterval == 0 { // no BlockInterval field in old snapshots
+		s.BlockInterval = defaultBlockInterval
 	}
-	if snap.TurnLength == 0 { // no TurnLength field in old snapshots
-		snap.TurnLength = defaultTurnLength
+	if s.TurnLength == 0 { // no TurnLength field in old snapshots
+		s.TurnLength = defaultTurnLength
 	}
 
 	if isSnake8Fork {
-		snap.TurnLength = snake8TurnLength
+		s.TurnLength = snake8TurnLength
 	}
 
 	// Records written before COR-174 persisted FrequencyRLP, and copy() now carries the
 	// field — so a legacy blob's caller-dependent bytes would otherwise propagate from
 	// this cache entry into every snapshot derived from it. Loaded entries are pristine.
-	snap.FrequencyRLP = nil
+	s.FrequencyRLP = nil
 
-	snap.config = config
-	snap.sigCache = sigCache
-	snap.ethAPI = ethAPI
-	snap.IsSnake8Fork = isSnake8Fork
-
-	return snap, nil
+	s.config = config
+	s.sigCache = sigCache
+	s.ethAPI = ethAPI
+	s.IsSnake8Fork = isSnake8Fork
 }
 
 // store inserts the snapshot into the database.
@@ -175,13 +183,18 @@ func loadSnapshot(config *params.ParliaConfig, sigCache *lru.Cache[common.Hash, 
 // build it. Everything that needs the value either embeds it in a header or recomputes
 // it from stakes, so nothing depends on it surviving a restart.
 func (s *Snapshot) store(db ethdb.Database) error {
-	persisted := *s
-	persisted.FrequencyRLP = nil
-	blob, err := json.Marshal(&persisted)
+	blob, err := s.persistedBlob()
 	if err != nil {
 		return err
 	}
 	return db.Put(append([]byte("parlia-"), s.Hash[:]...), blob)
+}
+
+// persistedBlob is the JSON store() writes: the snapshot with FrequencyRLP stripped.
+func (s *Snapshot) persistedBlob() ([]byte, error) {
+	persisted := *s
+	persisted.FrequencyRLP = nil
+	return json.Marshal(&persisted)
 }
 
 // copy creates a deep copy of the snapshot

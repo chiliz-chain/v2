@@ -8,9 +8,11 @@ name: BSC Upstream Sync
 #
 # Required secrets (the workflow cannot run without these):
 #   secrets.INFRA_GITHUB_CI_BOT_APP_ID       infra bot GitHub App — its
-#   secrets.INFRA_GITHUB_CI_BOT_PRIVATE_KEY  installation token does the
-#                               checkout/push and opens the PR (the default
-#                               GITHUB_TOKEN is not allowed to create PRs).
+#   secrets.INFRA_GITHUB_CI_BOT_PRIVATE_KEY  installation token, minted only in
+#                               the deliver job, pushes the sync branch and
+#                               opens the PR (the default GITHUB_TOKEN is not
+#                               allowed to create PRs). Checkouts use the
+#                               read-only default token (COR-381).
 #
 # Optional secrets / vars (the workflow degrades gracefully without these):
 #   secrets.ANTHROPIC_API_KEY   enables the conflict-resolution + release-impact
@@ -44,9 +46,9 @@ on:
         type: boolean
         default: false
 
-# The bot App token (generated per-run) performs checkout, push, and PR
-# creation, so the default GITHUB_TOKEN only needs read access here. The
-# guard job additionally reads open PRs.
+# The bot App token, minted in the deliver job only, does the push and the PR;
+# everything else — checkouts, tag lookups, the open-PR checks in the guard,
+# sync and report jobs — needs only this read access.
 permissions:
   contents: read
   pull-requests: read
@@ -72,7 +74,7 @@ jobs:
     steps:
       - name: Generate bot app token
         id: app-token
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@v3
         with:
           app-id: ${{ secrets.INFRA_GITHUB_CI_BOT_APP_ID }}
           private-key: ${{ secrets.INFRA_GITHUB_CI_BOT_PRIVATE_KEY }}
@@ -126,8 +128,9 @@ jobs:
       - name: Checkout notify script
         if: steps.check.outputs.skip == 'true'
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
+          persist-credentials: false # read-only and done; nothing to store
           sparse-checkout: |
             .github/scripts
 
@@ -160,33 +163,78 @@ jobs:
             --icon ':bnb-chain:' \
             -- "$text"
 
+  # The merge, the agent and the verification. Untrusted code runs here (the
+  # agent with --dangerously-skip-permissions, `go test` on merged upstream
+  # code), so this job holds NO GitHub write token: it hands the result to the
+  # deliver job as a bundle plus a validated handoff (COR-381).
   sync:
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    outputs:
+      # From the run itself, not from env: code in this job can rewrite env
+      # through $GITHUB_ENV, and this picks what the deliver job downloads.
+      artifact: bsc-sync-agent-logs-attempt-${{ github.run_attempt }}
+      handoff_artifact: bsc-sync-handoff-attempt-${{ github.run_attempt }}
+      detect_count: ${{ steps.detect.outputs.count }}
+      major_count: ${{ steps.detect.outputs.major_count }}
+      major_tags: ${{ steps.detect.outputs.major_tags }}
+      last_synced: ${{ steps.detect.outputs.last_synced }}
+      has_changes: ${{ steps.handoff.outputs.has_changes }}
+      # "success" only when a bundle file exists (see the bundle step).
+      bundle_outcome: ${{ steps.bundle.outputs.saved == 'true' && 'success' || 'none' }}
+      state_outcome: ${{ steps.state.outcome }}
+      rerun_blocked_by: ${{ steps.recheck.outputs.open_pr }}
+    env:
+      # One artifact per attempt: a re-run used to overwrite the previous
+      # attempt's logs and reports (the v1.8.1 attempt-1 report survived only
+      # in the job log). Scripts that name the artifact read this too.
+      ARTIFACT_NAME: bsc-sync-agent-logs-attempt-${{ github.run_attempt }}
+      # Pin the model for reproducible conflict resolution (don't rely on the
+      # CLI's shifting default). Override via the BSC_SYNC_CLAUDE_MODEL repo
+      # variable; BSC_SYNC_IMPACT_MODEL optionally picks a cheaper one for the
+      # release-impact report.
+      CLAUDE_MODEL: ${{ vars.BSC_SYNC_CLAUDE_MODEL || 'claude-opus-4-8' }}
+      IMPACT_MODEL: ${{ vars.BSC_SYNC_IMPACT_MODEL }}
+      # agent-lib.sh: bound each agent call, retry only transient failures,
+      # optional per-call spending cap. The per-call limit is a repo variable
+      # (BSC_SYNC_AGENT_TIMEOUT, e.g. 150m) so it can be raised without a
+      # commit: 60m stopped the v1.8.1 resolution on 2026-10-21, which had
+      # taken 50 min two days earlier (COR-384). Keep it under the merge
+      # step's budget below (260 min of work), or no call can start.
+      AGENT_TIMEOUT: ${{ vars.BSC_SYNC_AGENT_TIMEOUT || '120m' }}
+      AGENT_MAX_ATTEMPTS: 3
+      AGENT_RETRY_DELAY: 60
+      AGENT_MAX_BUDGET_USD: ${{ vars.BSC_SYNC_MAX_BUDGET_USD }}
+      # With no stored credential, a git command that needs one must fail, not
+      # wait for a prompt.
+      GIT_TERMINAL_PROMPT: 0
     steps:
-      # The default GITHUB_TOKEN is not permitted to create pull requests
-      # ("GitHub Actions is not permitted to create or approve pull requests").
-      # Use the infra bot GitHub App instead — its installation token is not
-      # subject to that restriction and also authenticates the branch push.
-      - name: Generate bot app token
-        id: app-token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.INFRA_GITHUB_CI_BOT_APP_ID }}
-          private-key: ${{ secrets.INFRA_GITHUB_CI_BOT_PRIVATE_KEY }}
-
+      # No credential is stored in the checkout (COR-381): the agent runs with
+      # --dangerously-skip-permissions in it, and verify-merge.sh runs `go test`
+      # on freshly merged upstream code — either could read a persisted token
+      # from .git/config. Checkout and tag lookups only need read access, which
+      # the default token has; the write token exists only in the deliver job.
       - name: Checkout (full history)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          fetch-depth: 0 # all branches and tags: version_released() finds release tags locally
           submodules: false # never touch the genesis submodule pointer
-          token: ${{ steps.app-token.outputs.token }} # push + PR as the bot app
+          persist-credentials: false
+
+      - name: Assert no stored git credentials
+        run: .github/scripts/bsc-sync/assert-no-credentials.sh
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: 1.25.x
+          # No module/build cache: this job runs untrusted code (the agent,
+          # `go test` on merged upstream code), and on a cache miss setup-go
+          # would SAVE whatever they left in GOCACHE/GOMODCACHE under a key
+          # other workflows restore. Slower, but nothing leaves this job that
+          # way (COR-381).
+          cache: false
 
       - name: Configure git identity
         run: |
@@ -227,20 +275,52 @@ jobs:
 
       - name: Install Claude Code CLI
         if: steps.agent.outputs.skip == ''
-        # Pinned for reproducible, supply-chain-safe runs (this job has
-        # contents: write). Bump via the CLAUDE_CODE_VERSION repo variable.
+        # Pinned for reproducible, supply-chain-safe runs: this job holds the
+        # Anthropic key and its output is what the deliver job pushes. Bump via
+        # the CLAUDE_CODE_VERSION repo variable.
         env:
           CLAUDE_CODE_VERSION: ${{ vars.CLAUDE_CODE_VERSION || '2.1.181' }}
         run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      # The guard job's check, again, here. "Re-run failed jobs" re-runs only
+      # this job and reuses the guard's cached skip=false, and runs this change
+      # turned red (partial PR, agent error) now offer that button — so without
+      # this, a re-run would open a second sync PR next to the first without
+      # anyone choosing `force`. A lookup failure proceeds, like the guard.
+      - name: Re-check for an open sync PR
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          open_pr=""
+          if [ "${FORCE:-false}" != "true" ]; then
+            open_pr=$(gh pr list --state open --base develop --limit 200 --json url,headRefName 2>/dev/null \
+              | .github/scripts/bsc-sync/open-sync-prs.sh | cut -d' ' -f1 || true)
+          fi
+          echo "open_pr=$open_pr" >> "$GITHUB_OUTPUT"
+          if [ -n "$open_pr" ]; then
+            echo "::notice::Sync PR $open_pr is open — not syncing (a re-run of a finished run). Dispatch with force to override."
+          fi
 
       - name: Detect new BSC tags
         id: detect
         env:
           TAGS_INPUT: ${{ github.event.inputs.tags }}
           INCLUDE_PRERELEASE: ${{ github.event.inputs.include_prerelease == 'true' && '1' || '0' }}
+          OPEN_SYNC_PR: ${{ steps.recheck.outputs.open_pr }}
         run: |
           set -euo pipefail
           : > "$MAJOR_TAGS_FILE"
+          if [ -n "${OPEN_SYNC_PR:-}" ]; then
+            # Behave as "nothing to sync": every later step is gated on count.
+            : > "$NEW_TAGS_FILE"
+            { echo "count=0"; echo "major_count=0"; echo "major_tags="; echo "last_synced="; } >> "$GITHUB_OUTPUT"
+            echo "Skipped: sync PR $OPEN_SYNC_PR is still open."
+            exit 0
+          fi
           if [ -n "${TAGS_INPUT:-}" ]; then
             # Explicit manual list: the human chose these deliberately, so the
             # major-release gate is bypassed (STOP_AT_MAJOR=0 semantics).
@@ -254,22 +334,72 @@ jobs:
           count=$(grep -c . "$NEW_TAGS_FILE" || true)
           major_count=$(grep -c . "$MAJOR_TAGS_FILE" || true)
           major_tags=$(paste -sd' ' "$MAJOR_TAGS_FILE" 2>/dev/null || true)
+          # Size the jump against the LAST-SYNCED tag, for both detection paths.
+          # Strict semver only holds majors back, so v1.7.8 -> v1.8.1 (a new
+          # minor line, 533 commits) sailed through labelled "patch" (COR-380).
+          # Minor lines still auto-sync; this feeds the louder Slack/PR/Linear
+          # treatment downstream.
+          last_synced=$(tr -d '[:space:]' < .github/bsc-sync/last-synced-tag)
+          bump_level=none
+          bump_note=""
+          if [ "$count" != "0" ]; then
+            # For the log and the early warning only: the size the PR, Slack and
+            # Linear use is computed by run-sync.sh from what it actually merged.
+            mapfile -t detected < "$NEW_TAGS_FILE"
+            newest=$(.github/scripts/bsc-sync/newest-tag.sh "${detected[@]}")
+            bump_level=$(.github/scripts/bsc-sync/bump-level.sh "$last_synced" "$newest")
+            bump_note=" (bump: $bump_level, $last_synced → $newest)"
+          fi
           {
             echo "count=$count"
             echo "major_count=$major_count"
             echo "major_tags=$major_tags"
+            echo "last_synced=$last_synced"
           } >> "$GITHUB_OUTPUT"
-          echo "Detected $count syncable tag(s); $major_count major release(s) held."
+          echo "Detected $count syncable tag(s)${bump_note}; $major_count major release(s) held."
+          if [ "$bump_level" = "minor" ]; then
+            echo "::warning::New upstream minor line ($last_synced → $newest): auto-syncing, but flagged as a high-risk release."
+          fi
+
+      # One tiny agent call before any merge (agent-preflight.sh): the v1.8.1
+      # retry spent ~30 minutes merging before it hit the usage limit. A failure
+      # here is recorded, not fatal, so the report/Slack/gate steps still run
+      # and say why; the merge is skipped.
+      - name: Check the Claude API before merging
+        id: preflight
+        if: steps.detect.outputs.count != '0' && steps.agent.outputs.skip == ''
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          # Its cost lands in $AGENT_REPORT_DIR/calls.tsv like every other
+          # agent call (agent-lib.sh), so the run's totals include it.
+          if msg=$(.github/scripts/bsc-sync/agent-preflight.sh); then
+            echo "Claude API reachable ($CLAUDE_MODEL)."
+          else
+            echo "::error::Claude API unusable — not merging anything: $msg"
+            echo "preflight_error=$msg" >> "$GITHUB_ENV"
+          fi
 
       - name: Merge tags & resolve conflicts
-        if: steps.detect.outputs.count != '0'
+        if: steps.detect.outputs.count != '0' && env.preflight_error == ''
+        # Each agent call is bounded by AGENT_TIMEOUT; this bounds the whole
+        # step. Sized for long conflict calls (two at the 120m default) plus
+        # the release-impact report, and to leave the rest of the job room
+        # under GitHub's 6-hour job cap: setup and a preflight with retries
+        # (~15 min), the verify step (45), then the bundle, handoff and
+        # artifact uploads, which are what carry the merge to the deliver job.
+        # A job killed at 6 h loses all of it. This is only a backstop:
+        # run-sync.sh stops by itself at RUN_DEADLINE (set below, 10 minutes
+        # earlier), with its outputs written.
+        timeout-minutes: 270
         env:
           SKIP_AGENT: ${{ steps.agent.outputs.skip }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          # Pin the model for reproducible conflict resolution (don't rely on
-          # the CLI's shifting default). Override via the BSC_SYNC_CLAUDE_MODEL
-          # repo variable.
-          CLAUDE_MODEL: ${{ vars.BSC_SYNC_CLAUDE_MODEL || 'claude-opus-4-8' }}
+          # Keep the preflight's row in calls.tsv; link the report's cost line
+          # to this run's summary, where the per-call breakdown is.
+          KEEP_AGENT_CALLS: 1
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           # Include run_attempt so re-running a workflow run pushes to a fresh
@@ -278,6 +408,11 @@ jobs:
           branch="bsc-sync/run-${{ github.run_id }}-${{ github.run_attempt }}"
           git checkout -b "$branch"
           echo "branch=$branch" >> "$GITHUB_ENV"
+
+          # 260 of the step's 270 minutes: no agent call (or retry) starts that
+          # could not finish by then (agent-lib.sh time_for_a_call).
+          RUN_DEADLINE=$(( $(date +%s) + 260 * 60 ))
+          export RUN_DEADLINE
 
           mapfile -t tags < "$NEW_TAGS_FILE"
           .github/scripts/bsc-sync/run-sync.sh "${tags[@]}"
@@ -293,7 +428,7 @@ jobs:
       # The script never fails deliberately (a draft PR carrying a red verdict
       # is more useful than no PR), and continue-on-error covers what isn't its
       # choice — an OOM-killed build, a lost exec bit, a shell abort. Without
-      # it, a verification hiccup would skip the Linear issue, the state push
+      # it, a verification hiccup would skip the state push, the Linear issue
       # and the PR itself, which is the opposite of the intent. An empty
       # verify_status is treated as red by the Slack step below.
       - name: Verify merged tree (build + smoke tests)
@@ -302,72 +437,53 @@ jobs:
         timeout-minutes: 45
         run: .github/scripts/bsc-sync/verify-merge.sh
 
-      # Every sync run gets its own Linear issue, and the draft PR references
-      # THAT issue — never COR-37 (the one-time automation build ticket).
-      # Linear links any PR whose title carries an issue identifier and its
-      # team automation re-opens the linked issue on PR open, so tagging the
-      # recurring PRs with COR-37 resurrected it on every run (COR-175).
-      # Degrades like the ANTHROPIC_API_KEY handling: no LINEAR_API_KEY, or
-      # any Linear failure, means the PR simply carries no identifier — a
-      # Linear outage must never block a sync.
-      # The team is addressed by UUID (repo variable, defaulting to Core Team)
-      # rather than resolved from its "COR" key at runtime: the lookup query
-      # needs the API key to carry the broad "Read" permission, while a fixed
-      # UUID lets the key be scoped to "Create issues" + one team only —
-      # least privilege for a long-lived CI secret.
-      - name: Create Linear issue for this sync
-        if: steps.detect.outputs.count != '0' && env.has_changes == 'true'
-        env:
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          LINEAR_TEAM_ID: ${{ vars.BSC_SYNC_LINEAR_TEAM_ID || 'b32d4213-c2ad-4fca-903c-dc6f7ce61d62' }} # default: Core Team
-        run: |
-          set -euo pipefail
-          sync_issue_ref=""
-          if [ -z "${LINEAR_API_KEY:-}" ]; then
-            echo "::notice::LINEAR_API_KEY not set — the sync PR will not reference a Linear issue."
-          else
-            payload=$(jq -n \
-              --arg team "$LINEAR_TEAM_ID" \
-              --arg title "Sync upstream BSC ${synced_tags}" \
-              --arg desc "Auto-created by the weekly BSC upstream sync ([workflow run](${RUN_URL})). The draft PR carries the full release-impact and conflict-resolution report, and closes this issue when it merges." \
-              '{query: "mutation($input: IssueCreateInput!) { issueCreate(input: $input) { issue { identifier url } } }", variables: {input: {teamId: $team, title: $title, description: $desc}}}')
-            sync_issue_ref=$(curl -sSf --max-time 30 -X POST https://api.linear.app/graphql \
-              -H "Authorization: $LINEAR_API_KEY" -H "Content-Type: application/json" \
-              --data "$payload" | jq -r '.data.issueCreate.issue.identifier // empty' || true)
-            if [ -n "$sync_issue_ref" ]; then
-              echo "Created Linear issue $sync_issue_ref for this sync run."
-            else
-              echo "::warning::Could not create a Linear issue (team id: $LINEAR_TEAM_ID) — proceeding without one."
-            fi
-          fi
-          echo "sync_issue_ref=$sync_issue_ref" >> "$GITHUB_ENV"
-
-      - name: Bump sync state & push
+      # The state commit is made here, in the sync job, so the bundle already
+      # holds the exact branch to push: the deliver job only pushes it, and a
+      # re-run of that job pushes the same commit (a no-op) instead of a new
+      # one that would not fast-forward. No hooks: nothing in this checkout is
+      # trusted after the agent and `go test` ran in it.
+      - name: Commit the sync state
+        id: state
         if: steps.detect.outputs.count != '0' && env.has_changes == 'true'
         run: |
           set -euo pipefail
           printf '%s\n' "$last_committed" > .github/bsc-sync/last-synced-tag
           git add .github/bsc-sync/last-synced-tag
-          git commit -m "chore(bsc-sync): advance last-synced tag to ${last_committed}${sync_issue_ref:+ [$sync_issue_ref]}"
-          git push origin "$branch"
+          # Unchanged (e.g. a manual re-sync of the recorded tag): nothing to
+          # commit, and "nothing to commit" must not fail the job.
+          if ! git diff --cached --quiet; then
+            git -c core.hooksPath=/dev/null commit -q -m "chore(bsc-sync): advance last-synced tag to ${last_committed}"
+          fi
 
-      - name: Open draft PR
-        id: pr
-        if: steps.detect.outputs.count != '0' && env.has_changes == 'true'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+      # The merged branch leaves this runner only as a bundle (COR-381): the
+      # deliver job pushes it from a clean runner, and if delivery fails it
+      # stays recoverable from the artifact — v1.8.1's ~59 minutes of verified
+      # agent work were lost when its push failed.
+      # Gated on the branch existing, not on has_changes: run-sync.sh may have
+      # died (exit 3 on an unrestorable checkout, or set -e) after merging some
+      # tags, before writing its outputs. Those merges must not be lost either;
+      # delivery stays gated on has_changes, so a half-done tree is never
+      # pushed. save-bundle.sh writes nothing when there are no new commits.
+      - name: Save the merged branch as a bundle
+        id: bundle
+        if: always() && env.branch != ''
         run: |
           set -euo pipefail
-          # "Closes <id>" makes Linear auto-close the per-run issue on merge.
-          if [ -n "${sync_issue_ref:-}" ]; then
-            printf '\n\nCloses %s\n' "$sync_issue_ref" >> "$REPORT_MD"
-          fi
-          url=$(gh pr create --draft --base develop --head "$branch" \
-            --title "chore: sync upstream BSC ($synced_tags)${sync_issue_ref:+ [$sync_issue_ref]}" \
-            --body-file "$REPORT_MD")
-          echo "Created draft PR: $url"
-          echo "pr_url=$url" >> "$GITHUB_ENV"
+          bundle="$RUNNER_TEMP/bsc-sync/sync.bundle"
+          .github/scripts/bsc-sync/save-bundle.sh "$bundle" "$branch" "$GITHUB_SHA"
+          # "saved" only when a bundle was actually written: with no new
+          # commits the script succeeds without one.
+          [ -f "$bundle" ] && echo "saved=true" >> "$GITHUB_OUTPUT" || true
+
+      # Results for the deliver and report jobs, as data (see handoff.sh).
+      - name: Write the handoff
+        id: handoff
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bsc-sync"
+          .github/scripts/bsc-sync/handoff.sh write "$RUNNER_TEMP/bsc-sync/handoff.env"
+          echo "has_changes=${has_changes:-false}" >> "$GITHUB_OUTPUT"
 
       # Mirror the agent's own reasoning into the job summary so a reviewer can
       # read it in the Actions UI without downloading the artifact. This is the
@@ -375,6 +491,8 @@ jobs:
       # actually want when auditing a 🟡 low-confidence merge (COR-169).
       - name: Publish agent logs to job summary
         if: always() && steps.detect.outputs.count != '0'
+        # Reporting only: it must not fail the job and block delivery.
+        continue-on-error: true
         run: |
           set -euo pipefail
           dir="${AGENT_REPORT_DIR:-$RUNNER_TEMP/bsc-sync/agent}"
@@ -396,7 +514,7 @@ jobs:
               head -n "$max_lines" "$log"
               if [ "$total" -gt "$max_lines" ]; then
                 echo
-                echo "_… truncated at $max_lines of $total lines — full log in the \`bsc-sync-agent-logs\` artifact._"
+                echo "_… truncated at $max_lines of $total lines — full log in the \`$ARTIFACT_NAME\` artifact._"
               fi
               echo
               echo "</details>"
@@ -405,169 +523,407 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "Summarised $(find "$dir" -name 'agent-*.log' | wc -l) agent log(s)."
 
+      # What each agent call cost, for every run that made one — including a
+      # failed preflight or a timeout, which have no PR to carry it. Slack only
+      # gets the alerts (COR-384).
+      - name: Publish agent cost to the run summary
+        if: always() && steps.detect.outputs.count != '0'
+        continue-on-error: true
+        run: .github/scripts/bsc-sync/cost-summary.sh --markdown "$AGENT_REPORT_DIR" >> "$GITHUB_STEP_SUMMARY"
+
       # Uploads the whole scratch dir: agent logs & JSON reports, the PR body,
-      # and the detected tag lists. The old path was the hidden `.bsc-sync-agent/`
-      # directory, which upload-artifact@v4 silently skipped (it excludes hidden
-      # files by default since v4.4) — that shipped an artifact containing only
-      # the PR body, with `if-no-files-found: ignore` hiding it. Hence the
-      # non-hidden scratch layout, `include-hidden-files` so a dotted path can
-      # never empty the artifact again, and `warn` so a future empty upload is
-      # visible instead of silent (COR-169).
+      # the bundle, the handoff and the detected tag lists. The old path was the
+      # hidden `.bsc-sync-agent/` directory, which upload-artifact@v4 silently
+      # skipped (it excludes hidden files by default since v4.4) — that shipped
+      # an artifact containing only the PR body, with `if-no-files-found:
+      # ignore` hiding it. Hence the non-hidden scratch layout,
+      # `include-hidden-files` so a dotted path can never empty the artifact
+      # again, and `warn` so a future empty upload is visible instead of silent
+      # (COR-169).
+      # The report job only needs handoff.env; the full artifact (bundle, agent
+      # logs) can be large.
+      - name: Upload the handoff
+        if: always() && steps.detect.outputs.count != '0'
+        uses: actions/upload-artifact@v6
+        with:
+          name: bsc-sync-handoff-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bsc-sync/handoff.env
+          if-no-files-found: warn
+
       - name: Upload agent logs & reports
         if: always() && steps.detect.outputs.count != '0'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: bsc-sync-agent-logs
+          name: ${{ env.ARTIFACT_NAME }}
           path: ${{ runner.temp }}/bsc-sync/
           include-hidden-files: true
           if-no-files-found: warn
 
-      # The notification below is always(), so it must not depend on the main
-      # checkout having succeeded — extracting the notifier into a repo file
-      # introduced that dependency, which the previous inline curl did not have.
-      # continue-on-error to match the notify step it serves: that one is
-      # deliberately non-fatal so a Slack outage cannot redden a good sync, and
-      # without it here a flaky checkout does precisely that — marking a run
-      # failed after the PR was opened and last-synced-tag pushed, while Slack
-      # says "ready for review".
-      - name: Checkout notifier (independent of the main checkout)
-        if: always()
-        continue-on-error: true
-        uses: actions/checkout@v4
+  # Push and open the PR from a CLEAN runner (COR-381). Only this job ever holds
+  # the bot App token, and nothing untrusted has run here: it checks out the
+  # commit the run started from, takes the merged branch from the bundle and
+  # the run's results from the validated handoff, and executes none of it.
+  deliver:
+    needs: sync
+    # Not tied to the sync job's overall result: a reporting step failing there
+    # must not strand a merged, bundled branch. What delivery needs is a merge
+    # and its bundle.
+    # And only with the state commit made: a PR without the advanced
+    # last-synced-tag would, once merged, have every later run re-detect the
+    # same releases. The bundle stays in the artifact for manual recovery.
+    if: >-
+      !cancelled() && needs.sync.outputs.has_changes == 'true'
+      && needs.sync.outputs.bundle_outcome == 'success'
+      && needs.sync.outputs.state_outcome == 'success'
+    runs-on: ubuntu-latest
+    env:
+      ARTIFACT_NAME: ${{ needs.sync.outputs.artifact }}
+      GIT_TERMINAL_PROMPT: 0
+    outputs:
+      pr_url: ${{ steps.pr.outputs.url }}
+      sync_issue_ref: ${{ steps.ref.outputs.ref }}
+      refusal: ${{ steps.take.outputs.refusal }}
+      token_outcome: ${{ steps.app-token.outcome }}
+      push_outcome: ${{ steps.push.outcome }}
+      pr_outcome: ${{ steps.pr.outcome }}
+    steps:
+      - name: Checkout (full history, for the bundle's base)
+        uses: actions/checkout@v5
         with:
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+
+      - name: Download the sync results
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.sync.outputs.artifact }}
+          path: ${{ runner.temp }}/bsc-sync
+
+      - name: Load the handoff (validated)
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/bsc-sync"
+          .github/scripts/bsc-sync/handoff.sh load "$scratch/handoff.env" >> "$GITHUB_ENV"
+          echo "REPORT_MD=$scratch/bsc-sync-report.md" >> "$GITHUB_ENV"
+
+      # The branch name must be this run's, and the bundle must hold it.
+      - name: Take the merged branch from the bundle
+        id: take
+        run: |
+          set -euo pipefail
+          case "${branch:-}" in
+            "bsc-sync/run-${GITHUB_RUN_ID}-"[0-9]*) ;;
+            *) echo "::error::handoff branch '${branch:-}' is not this run's sync branch"; exit 1 ;;
+          esac
+          bundle="$RUNNER_TEMP/bsc-sync/sync.bundle"
+          git bundle verify -q "$bundle"
+          git fetch -q "$bundle" "$branch:$branch"
+          echo "Took $branch ($(git rev-list --count "$GITHUB_SHA..$branch") commit(s)) from the bundle."
+          # Built on this run's start commit, and no workflow changes: a pushed
+          # workflow would run with the repo's secrets (check-sync-branch.sh).
+          if ! reason=$(.github/scripts/bsc-sync/check-sync-branch.sh "$GITHUB_SHA" "$branch"); then
+            echo "refusal=$reason" >> "$GITHUB_OUTPUT"
+            echo "::error::Not pushing $branch: $reason"
+            exit 1
+          fi
+
+      # The bot App token is minted right before it is used: an installation
+      # token lives one hour, and the v1.8.1 run reached its push 63 minutes in
+      # and died on "could not read Username" (COR-380).
+      - name: Mint bot app token for the push and the PR
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.INFRA_GITHUB_CI_BOT_APP_ID }}
+          private-key: ${{ secrets.INFRA_GITHUB_CI_BOT_PRIVATE_KEY }}
+
+      - name: Push the sync branch
+        id: push
+        env:
+          PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          # The token goes on this command line only, never into the config.
+          # The empty value resets http.extraHeader's multi-valued list first
+          # (documented git behaviour), so only this token goes out.
+          auth=$(printf 'x-access-token:%s' "$PUSH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          git -c core.hooksPath=/dev/null \
+              -c http.https://github.com/.extraheader= \
+              -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" \
+              push origin "$branch"
+
+      # A re-run of this job (push already done, PR and Linear issue maybe too)
+      # must not open a second PR or a second Linear issue. The PR is the one
+      # durable record shared by every attempt, so it is opened FIRST and the
+      # issue's reference is written into it right after the issue exists:
+      # a retry finds the PR, reads the reference from its title, and creates
+      # nothing new. (The Linear key can only create issues — it cannot look
+      # one up — so the reference has to live on GitHub.)
+      - name: Look for this branch's PR
+        id: existing
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          pr=$(gh pr list --state open --head "$branch" --json url,title --jq '.[0] // empty')
+          url=$(printf '%s' "$pr" | jq -r '.url // empty')
+          # A Linear reference already in the title: "… [COR-123]".
+          ref=$(printf '%s' "$pr" | jq -r '.title // empty' | sed -nE 's/.*\[([A-Z]+-[0-9]+)\]$/\1/p')
+          { echo "url=$url"; echo "ref=$ref"; } >> "$GITHUB_OUTPUT"
+          [ -z "$url" ] || echo "PR already open: $url${ref:+ (Linear $ref)}"
+
+      - name: Open draft PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          FROM_TAG: ${{ needs.sync.outputs.last_synced }}
+          EXISTING_PR: ${{ steps.existing.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -n "$EXISTING_PR" ]; then
+            echo "url=$EXISTING_PR" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Sized once by run-sync.sh, from the newest tag it merged (handoff).
+          bump="${bump_level:-}"
+          range="${from_tag:-$FROM_TAG} → ${newest_synced:-$last_committed}"
+          marker=""
+          # The report already carries a "this PR is partial" banner; the title
+          # has to say it too, or the PR list reads as a complete sync.
+          [ "${incomplete:-false}" = "true" ] && marker=" (partial — missing ${not_synced_tags})"
+          case "$bump" in
+            minor|major)
+              marker=" ($bump line)$marker"
+              # Lead the PR body with the risk, above the release-impact report:
+              # a minor line merges mostly WITHOUT conflicts, so the conflict
+              # table alone understates it (COR-380).
+              {
+                printf '> ⚠️ **High-risk upstream release — new %s line (%s).**\n' "$bump" "$range"
+                printf '> A new %s line usually refactors the files the Chiliz invariants live in, often without a conflict to show for it.\n' "$bump"
+                # shellcheck disable=SC2016 # literal Markdown backticks
+                printf '> Audit the whole Release impact section, not just the conflict table, and run a multi-validator devnet (`dc.yaml`) before release\n'
+                printf '> (CLAUDE.md, "Verification after a merge").\n\n'
+                cat "$REPORT_MD"
+              } > "$REPORT_MD.tmp" && mv "$REPORT_MD.tmp" "$REPORT_MD"
+              ;;
+          esac
+          url=$(gh pr create --draft --base develop --head "$branch" \
+            --title "chore: sync upstream BSC $range$marker" \
+            --body-file "$REPORT_MD")
+          echo "Created draft PR: $url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # Every sync run gets its own Linear issue, and the draft PR references
+      # THAT issue — never COR-37 (the one-time automation build ticket).
+      # Linear links any PR whose title carries an issue identifier and its
+      # team automation re-opens the linked issue on PR open, so tagging the
+      # recurring PRs with COR-37 resurrected it on every run (COR-175).
+      # Created only once the branch is on GitHub (before COR-380 a failed push
+      # left an issue with nothing behind it, COR-379), and only when the PR
+      # does not already carry one (a retry of this job).
+      # Degrades like the ANTHROPIC_API_KEY handling: no LINEAR_API_KEY, or
+      # any Linear failure, means the PR simply carries no identifier — a
+      # Linear outage must never block a sync.
+      # The team is addressed by UUID (repo variable, defaulting to Core Team)
+      # rather than resolved from its "COR" key at runtime: the lookup query
+      # needs the API key to carry the broad "Read" permission, while a fixed
+      # UUID lets the key be scoped to "Create issues" + one team only —
+      # least privilege for a long-lived CI secret. The same constraint is why
+      # the whole issue body is built up front (linear-issue-payload.sh): there
+      # is no issueUpdate permission to fill it in later.
+      - name: Create Linear issue for this sync
+        id: linear
+        if: steps.existing.outputs.ref == ''
+        continue-on-error: true
+        env:
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          FROM_TAG: ${{ needs.sync.outputs.last_synced }}
+          MAJOR_TAGS: ${{ needs.sync.outputs.major_tags }}
+          LINEAR_TEAM_ID: ${{ vars.BSC_SYNC_LINEAR_TEAM_ID || 'b32d4213-c2ad-4fca-903c-dc6f7ce61d62' }} # default: Core Team
+          LINEAR_PROJECT_ID: ${{ vars.BSC_SYNC_LINEAR_PROJECT_ID }}
+          LINEAR_LABEL_ID: ${{ vars.BSC_SYNC_LINEAR_LABEL_ID }}
+        run: |
+          set -euo pipefail
+          sync_issue_ref=""
+          if [ -z "${LINEAR_API_KEY:-}" ]; then
+            echo "::notice::LINEAR_API_KEY not set — the sync PR will not reference a Linear issue."
+          else
+            payload=$(.github/scripts/bsc-sync/linear-issue-payload.sh || true)
+            if [ -n "$payload" ]; then
+              sync_issue_ref=$(curl -sSf --max-time 30 -X POST https://api.linear.app/graphql \
+                -H "Authorization: $LINEAR_API_KEY" -H "Content-Type: application/json" \
+                --data "$payload" | jq -r '.data.issueCreate.issue.identifier // empty' || true)
+            fi
+            if [ -n "$sync_issue_ref" ]; then
+              echo "Created Linear issue $sync_issue_ref for this sync run."
+            else
+              echo "::warning::Could not create a Linear issue (team id: $LINEAR_TEAM_ID) — proceeding without one."
+            fi
+          fi
+          echo "ref=$sync_issue_ref" >> "$GITHUB_OUTPUT"
+
+      # Straight after creating the issue: this edit is what lets a retry see
+      # it. "[REF]" in the title links the PR in Linear; "Closes REF" in the
+      # body auto-closes the issue when the PR merges.
+      - name: Link the PR to the Linear issue
+        id: link
+        if: steps.linear.outputs.ref != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          REF: ${{ steps.linear.outputs.ref }}
+        run: |
+          set -euo pipefail
+          title=$(gh pr view "$PR_URL" --json title --jq .title)
+          gh pr view "$PR_URL" --json body --jq .body > "$RUNNER_TEMP/pr-body.md"
+          printf '\n\nCloses %s\n' "$REF" >> "$RUNNER_TEMP/pr-body.md"
+          # Retried: the issue already exists, and until this edit lands a
+          # re-run of the job cannot see it and would create a second one.
+          for attempt in 1 2 3; do
+            if gh pr edit "$PR_URL" --title "$title [$REF]" --body-file "$RUNNER_TEMP/pr-body.md"; then
+              echo "Linked $PR_URL to $REF."
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep $((attempt * 10))
+          done
+          echo "::error::Could not write $REF into $PR_URL — add '[$REF]' to its title by hand before re-running, or a second issue will be created."
+          exit 1
+
+      # The Linear reference this run ends up with, new or found on the PR.
+      - name: Record the Linear reference
+        id: ref
+        if: always()
+        env:
+          FOUND: ${{ steps.existing.outputs.ref }}
+          CREATED: ${{ steps.linear.outputs.ref }}
+        run: echo "ref=${CREATED:-$FOUND}" >> "$GITHUB_OUTPUT"
+
+  # Slack and the final verdict, from what the sync and deliver jobs did. Runs
+  # whenever the sync ran (always()), on its own clean runner.
+  report:
+    needs: [guard, sync, deliver]
+    if: always() && needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      # Two tries: everything below needs these scripts, and a transient
+      # checkout failure must not leave the channel without a message.
+      - name: Checkout the scripts
+        id: scripts
+        continue-on-error: true
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
           sparse-checkout: |
             .github/scripts
-          path: .ci-notify
 
+      - name: Checkout the scripts (retry)
+        if: steps.scripts.outcome == 'failure'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Download the sync results
+        id: download
+        if: needs.sync.outputs.detect_count != '0' && needs.sync.outputs.detect_count != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.sync.outputs.handoff_artifact }}
+          path: ${{ runner.temp }}/bsc-sync
+
+      - name: Load the handoff (validated)
+        id: load
+        if: steps.download.outcome == 'success'
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/bsc-sync/handoff.env"
+          [ -s "$f" ] || { echo "::error::the sync job's handoff.env is missing or empty"; exit 1; }
+          .github/scripts/bsc-sync/handoff.sh load "$f" >> "$GITHUB_ENV"
+
+      # always(): continue-on-error does not make a step run after an EARLIER
+      # failure — a failed handoff load would otherwise skip the very message
+      # that reports it.
       - name: Notify Slack (#bu-chiliz-core-squad)
         if: always()
         continue-on-error: true
         env:
           SLACK_CI_BOT_TOKEN: ${{ secrets.SLACK_CI_BOT_TOKEN }}
-          DETECT_COUNT: ${{ steps.detect.outputs.count }}
-          MAJOR_COUNT: ${{ steps.detect.outputs.major_count }}
-          MAJOR_TAGS: ${{ steps.detect.outputs.major_tags }}
+          DETECT_COUNT: ${{ needs.sync.outputs.detect_count }}
+          RERUN_BLOCKED_BY: ${{ needs.sync.outputs.rerun_blocked_by }}
+          MAJOR_COUNT: ${{ needs.sync.outputs.major_count }}
+          MAJOR_TAGS: ${{ needs.sync.outputs.major_tags }}
+          FROM_TAG: ${{ needs.sync.outputs.last_synced }}
+          ARTIFACT_NAME: ${{ needs.sync.outputs.artifact }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # What was actually delivered, not just merged: before COR-380 a
+          # failed push still produced "ready for review".
+          pr_url: ${{ needs.deliver.outputs.pr_url }}
+          sync_issue_ref: ${{ needs.deliver.outputs.sync_issue_ref }}
+          REFUSAL: ${{ needs.deliver.outputs.refusal }}
+          TOKEN_OUTCOME: ${{ needs.deliver.outputs.token_outcome }}
+          PUSH_OUTCOME: ${{ needs.deliver.outputs.push_outcome }}
+          PR_OUTCOME: ${{ needs.deliver.outputs.pr_outcome }}
+          BUNDLE_OUTCOME: ${{ needs.sync.outputs.bundle_outcome }}
+          STATE_OUTCOME: ${{ needs.sync.outputs.state_outcome }}
+          COST_WARN_USD: ${{ vars.BSC_SYNC_COST_WARN_USD }}
+          # Tags were detected but the run's results could not be read: say so
+          # rather than guess from defaults.
+          # Same expression as the gate below: an empty detect_count (the sync
+          # job died before detect) is "results missing" too, for both.
+          HANDOFF_MISSING: ${{ needs.sync.outputs.detect_count != '0' && steps.load.outcome != 'success' }}
+          # Read-only lookup of open sync PRs for the retry advice.
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Prefer the main checkout, fall back to the dedicated one above.
-          notify=.github/scripts/slack-notify.sh
-          [ -x "$notify" ] || notify=.ci-notify/.github/scripts/slack-notify.sh
+          # Other open sync PRs decide whether a retry needs force: a forced
+          # run skips the guard's lookup, so an earlier PR may still be open.
+          # Only needed when tags were found and this run opened no PR — the
+          # only outcomes whose message gives retry advice — so any open sync
+          # PR found here is an earlier one.
+          OPEN_SYNC_PRS=""
+          if [ "${DETECT_COUNT:-0}" != "0" ] && [ -z "${pr_url:-}" ]; then
+            # Excluding this run's own branches: `gh pr create` can open the PR
+            # and still exit non-zero (timeout after the POST), leaving pr_url
+            # empty — this run's PR must not be reported as "an earlier" one.
+            OPEN_SYNC_PRS=$(gh pr list --state open --base develop --limit 200 --json url,headRefName 2>/dev/null \
+              | .github/scripts/bsc-sync/open-sync-prs.sh --exclude-prefix "bsc-sync/run-${GITHUB_RUN_ID}-") \
+              || OPEN_SYNC_PRS=unknown
+          fi
+          export OPEN_SYNC_PRS
+          # The message is built by a script so every outcome can be rendered
+          # locally (.github/scripts/bsc-sync/tests/slack-text.bats). A builder
+          # failure must still post SOMETHING: this step is continue-on-error,
+          # so dying here would drop the message silently.
+          text=$(.github/scripts/bsc-sync/slack-text.sh) || text=":warning: *BSC upstream sync finished* — the Slack summary could not be built. Check <${RUN_URL}|the workflow run>."
           # No token guard here: slack-notify.sh no-ops and exits 0 when
           # SLACK_CI_BOT_TOKEN is unset, so the message is still built (cheap) and
           # the guard lives in exactly one place.
-
-          # Slack mrkdwn links (fall back to plain text if a URL is missing).
-          run_link="<${RUN_URL}|the workflow run>"
-          pr_link="draft PR"
-          [ -n "${pr_url:-}" ] && pr_link="<${pr_url}|draft PR>"
-
-          # Human-readable tag lists (comma-separated; tags are space-separated).
-          # Default to empty FIRST: on a no-new-tags / early-failure run the
-          # merge step never exports these, and `${var// /, }` on an unset var
-          # under `set -u` aborts this (always-run) step on bash 4.4+ (the CI
-          # runner) — which would silently drop the notification.
-          synced_tags="${synced_tags:-}"; errored_tags="${errored_tags:-}"
-          tags_disp="${synced_tags// /, }"
-          errored_disp="${errored_tags// /, }"
-          synced_n="$(printf '%s' "${synced_tags:-}" | wc -w | tr -d ' ')"
-
-          # Characterize the synced releases by semver: a bumped patch (x.y.Z,
-          # Z>0) is a maintenance / bug-fix release; x.y.0 starts a new minor
-          # line = feature release. A quick at-a-glance hint (heuristic).
-          kind=""
-          if [ -n "${synced_tags:-}" ]; then
-            feat=0; maint=0
-            while IFS= read -r t; do
-              [ -n "$t" ] || continue
-              p="$(printf '%s' "$t" | sed -nE 's/^v?[0-9]+\.[0-9]+\.([0-9]+).*/\1/p')"
-              [ -z "$p" ] && continue
-              if [ "$p" = "0" ]; then feat=1; else maint=1; fi
-            done < <(printf '%s\n' "${synced_tags}" | tr ' ' '\n')
-            if [ "$feat" = 1 ] && [ "$maint" = 1 ]; then kind="feature + maintenance releases"
-            elif [ "$feat" = 1 ]; then kind="feature release(s) — new minor version"
-            elif [ "$maint" = 1 ]; then kind="maintenance / bug-fix release(s) — patch"
-            else kind="release(s)"; fi
-          fi
-
-          # Major-release note (appended to whatever the run produced).
-          major_line=""
-          if [ "${MAJOR_COUNT:-0}" != "0" ] && [ -n "${MAJOR_COUNT:-}" ]; then
-            major_line=":mega: *Heads up — major release(s) NOT auto-merged* (too risky for the bot): ${MAJOR_TAGS}. A human needs to sync these manually."
-          fi
-
-          if [ "${agent_error:-0}" != "0" ] && [ -n "${agent_error:-}" ]; then
-            # Highest severity: the AI stopped working mid-run — the sync is
-            # INCOMPLETE. Say so loudly; a green message must not read as success.
-            text=$(printf '%s\n' \
-              ":rotating_light: *BSC upstream sync FAILED — incomplete*" \
-              "The AI that resolves merge conflicts stopped partway (usually a Claude API / usage-limit error), so the sync did *not* finish." \
-              "• *Synced OK:* ${tags_disp:-none}" \
-              "• *NOT synced (need a re-run):* ${errored_disp:-unknown} — and any releases after them" \
-              "*What to do:* once the Claude API is available again, re-run ${run_link} with the *force* option (needed because the partial PR would otherwise trip the duplicate-PR guard).${pr_url:+ A partial ${pr_link} was opened for the releases that did sync — close it once the forced re-run produces a complete PR.}")
-            [ -n "$major_line" ] && text=$(printf '%s\n' "$text" "$major_line")
-          elif [ "${DETECT_COUNT}" = "0" ]; then
-            if [ -n "$major_line" ]; then
-              text=$(printf '%s\n' ":information_source: *BSC upstream sync*" "No standard releases to auto-merge this week." "$major_line")
-            else
-              text=$(printf '%s\n' ":white_check_mark: *BSC upstream sync — nothing to do*" "No new upstream BSC releases this week; our fork is already up to date.")
-            fi
-          elif [ "${has_changes:-false}" = "true" ]; then
-            # Build a plain-language conflict summary from the non-zero buckets.
-            cs=""
-            add() { [ -n "$cs" ] && cs="$cs; "; cs="$cs$1"; }
-            [ "${high:-0}" != "0" ] && add "Claude auto-resolved ${high} file(s)"
-            [ "${low:-0}" != "0" ] && add ":large_yellow_circle: ${low} file(s) flagged as low-confidence (search the diff for \`TODO: Claude flagged\`)"
-            [ "${unresolved:-0}" != "0" ] && add ":red_circle: ${unresolved} file(s) could NOT be resolved (raw conflict markers left in place)"
-            [ "${unverified:-0}" != "0" ] && add ":large_yellow_circle: ${unverified} tag(s) resolved but unverified — please eyeball"
-            [ -z "$cs" ] && cs="all releases merged cleanly — no conflicts :white_check_mark:"
-
-            # Build + smoke-test verdict (COR-176). Surfaced in Slack because a
-            # red verification buried in the PR body is a red flag nobody reads.
-            case "${verify_status:-}" in
-              pass)       add ":white_check_mark: build + smoke tests passed" ;;
-              fail)       add ":red_circle: *build or smoke tests FAILED* — see the Verification section of the PR" ;;
-              unverified) add ":red_circle: *no test signal* — a test binary never completed; those packages are untested (not a known failure)" ;;
-              *)          add ":red_circle: *verification did not run to completion* — no build/test signal at all" ;;
-            esac
-
-            # Call to action scales with severity. A red verification outranks the
-            # resolution-confidence buckets: a clean merge that does not build is
-            # exactly the COR-37 shape, and the CTA must never say "merge" for it.
-            # An empty verify_status counts as red — the step is gated on the same
-            # condition as this branch, so blank means it did not complete.
-            verify_red=false
-            case "${verify_status:-}" in pass) ;; *) verify_red=true ;; esac
-            if [ "${unresolved:-0}" != "0" ] && [ "$verify_red" = "true" ]; then
-              action=":red_circle: *Action required:* unresolved conflicts AND the merged tree did not verify — fix both before merging the ${pr_link}."
-            elif [ "$verify_red" = "true" ]; then
-              action=":red_circle: *Action required:* the merged tree did NOT verify — investigate the Verification section of the ${pr_link}; do not merge until it is green."
-            elif [ "${unresolved:-0}" != "0" ]; then
-              action=":red_circle: *Action required:* fix the unresolved conflicts, then review & merge the ${pr_link}."
-            elif [ "${low:-0}" != "0" ] || [ "${unverified:-0}" != "0" ]; then
-              action=":eyes: *Action:* double-check the flagged/unverified resolutions, then review & merge the ${pr_link}."
-            else
-              action=":white_check_mark: *Action:* sanity-check the resolutions, then review & merge the ${pr_link}."
-            fi
-
-            text=$(printf '%s\n' \
-              ":arrows_counterclockwise: *BSC upstream sync — ${synced_n} new release(s) ready for review*" \
-              "• *Releases:* ${tags_disp:-none}" \
-              "• *Type:* ${kind:-release(s)}" \
-              "• *Conflicts:* ${cs}" \
-              "$action")
-            [ -n "$major_line" ] && text=$(printf '%s\n' "$text" "$major_line")
-          else
-            # New releases found but nothing could be committed (e.g. AI
-            # unavailable, or a merge that couldn't even start).
-            text=$(printf '%s\n' \
-              ":warning: *BSC upstream sync — could not complete*" \
-              "New upstream release(s) were found but none could be merged automatically, so no PR was opened." \
-              "*What to do:* check ${run_link} and sync manually.")
-            [ -n "$major_line" ] && text=$(printf '%s\n' "$text" "$major_line")
-          fi
-          "$notify" \
+          .github/scripts/slack-notify.sh \
             --channel '#bu-chiliz-core-squad' \
             --username 'Chiliz Client BSC Sync' \
             --icon ':bnb-chain:' \
             -- "$text"
+
+      # run-sync.sh exits 0 when the agent errors (so the report, artifacts and
+      # Slack still happen), which left the v1.8.1 retry GREEN in the Actions
+      # UI while Slack said FAILED (COR-380). Last step, so everything above
+      # has already run: turn an undelivered sync into a red job. That includes
+      # the no-ANTHROPIC_API_KEY mode when a tag conflicts: the run still
+      # degrades gracefully (report, artifacts, Slack), but it did not sync,
+      # and a human has to act — so it is red, not green.
+      - name: Fail the run if the sync did not deliver
+        if: "!cancelled() && needs.sync.outputs.detect_count != '0'"
+        # Cases and rationale live in the script (tested in tests/delivery-gate.bats).
+        env:
+          pr_url: ${{ needs.deliver.outputs.pr_url }}
+          # Without the handoff, agent_error / incomplete are unknown and would
+          # default to "fine": a partial PR could pass. Unknown is a failure.
+          HANDOFF_MISSING: ${{ needs.sync.outputs.detect_count != '0' && steps.load.outcome != 'success' }}
+        run: .github/scripts/bsc-sync/delivery-gate.sh

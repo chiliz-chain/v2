@@ -155,3 +155,69 @@ func TestTimestampCompatError(t *testing.T) {
 	require.Equal(t, newTimestampCompatError(errWhat, newUint64(0), newUint64(1681338455)).Error(),
 		"mismatching Shanghai fork timestamp in database (have timestamp 0, want timestamp 1681338455, rewindto timestamp 0)")
 }
+
+// TestIsDragon8FixSpicyActivation pins COR-257: Spicy's dragon8FixTime is the
+// table epoch (1717582793), but the chain kept the legacy schedule until block
+// 14,670,432 at 1717585240. The times are golden literals read from Spicy's
+// headers and Tokenomics deposits, not read back from any config.
+func TestIsDragon8FixSpicyActivation(t *testing.T) {
+	check := func(t *testing.T, c *ChainConfig, ts uint64, want bool) {
+		t.Helper()
+		if got := c.IsDragon8Fix(ts); got != want {
+			t.Errorf("chain %v: IsDragon8Fix(%d) = %v, want %v", c.ChainID, ts, got, want)
+		}
+		if got := c.Rules(big.NewInt(0), false, ts).Dragon8Fix; got != want {
+			t.Errorf("chain %v: Rules(%d).Dragon8Fix = %v, want %v", c.ChainID, ts, got, want)
+		}
+	}
+
+	spicy := &ChainConfig{ChainID: big.NewInt(88882), Dragon8Time: newUint64(1714381800), Dragon8FixTime: newUint64(1717582793), Dragon8FixActivation: newUint64(1717585240)}
+	for ts, want := range map[uint64]bool{
+		1717582792: false,
+		1717582793: false, // dragon8FixTime: the table epoch, not the activation
+		1717582794: false, // block 14,670,010, which still ran legacy Dragon8
+		1717585236: false, // block 14,670,431, the last legacy block
+		1717585240: true,  // block 14,670,432, the first Dragon8Fix block
+		1749118795: true,
+	} {
+		check(t, spicy, ts, want)
+	}
+
+	mainnet := &ChainConfig{ChainID: big.NewInt(88888), Dragon8FixTime: newUint64(1718611200)}
+	check(t, mainnet, 1718611199, false)
+	check(t, mainnet, 1718611200, true)
+
+	// The activation comes from the config alone: the chain ID plays no part, and
+	// without dragon8FixActivation the table activates at dragon8FixTime.
+	noActivation := *spicy
+	noActivation.Dragon8FixActivation = nil
+	check(t, &noActivation, 1717582792, false)
+	check(t, &noActivation, 1717582793, true)
+	check(t, &noActivation, 1717585236, true)
+
+	otherChain := *spicy
+	otherChain.ChainID = big.NewInt(88888)
+	check(t, &otherChain, 1717585236, false)
+	check(t, &otherChain, 1717585240, true)
+}
+
+// TestDragon8FixActivationValidation: an activation needs an epoch and cannot
+// precede it, so a typo in the genesis cannot silently move the table's epoch.
+func TestDragon8FixActivationValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fix, activ *uint64
+		wantErr    bool
+	}{
+		{"unset", newUint64(1717582793), nil, false},
+		{"after epoch", newUint64(1717582793), newUint64(1717585240), false},
+		{"at epoch", newUint64(1717582793), newUint64(1717582793), false},
+		{"without dragon8FixTime", nil, newUint64(1717585240), true},
+		{"before epoch", newUint64(1717585240), newUint64(1717582793), true},
+	} {
+		c := &ChainConfig{Dragon8FixTime: tc.fix, Dragon8FixActivation: tc.activ}
+		if err := c.CheckConfigForkOrder(); (err != nil) != tc.wantErr {
+			t.Errorf("%s: CheckConfigForkOrder() = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
+	}
+}

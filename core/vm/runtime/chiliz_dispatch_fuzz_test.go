@@ -45,7 +45,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/systemcontract"
-	"github.com/ethereum/go-ethereum/core/opcodeCompiler/compiler"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -137,23 +136,28 @@ func runDispatch(cfg *Config, variant uint8, target common.Address, input []byte
 	cfg.State.Prepare(rules, cfg.Origin, cfg.Coinbase, dest, vm.ActivePrecompiles(rules), nil)
 
 	value := uint256.MustFromBig(cfg.Value)
+	// Gas is a vm.GasBudget rather than a plain uint64 as of the v1.8.1 upstream
+	// sync; the harness keeps reporting the leftover as a uint64 so the
+	// "leftOver <= GasLimit" property below reads unchanged.
+	budget := vm.NewGasBudget(cfg.GasLimit)
+	var leftOverBudget vm.GasBudget
 	switch variant % dispatchKinds {
 	case dispatchCall:
-		_, leftOver, err = evm.Call(caller, target, input, cfg.GasLimit, value)
+		_, leftOverBudget, err = evm.Call(caller, target, input, budget, value)
 	case dispatchCallCode:
-		_, leftOver, err = evm.CallCode(caller, target, input, cfg.GasLimit, value)
+		_, leftOverBudget, err = evm.CallCode(caller, target, input, budget, value)
 	case dispatchDelegateCall:
 		// originCaller is the frame the delegation chain started in; caller is
 		// the immediate one, and it is the immediate one precompileOrHook is
 		// given. Passing a distinct originCaller keeps the two apart, so a
 		// swap of the arguments shows up as an invalid-caller verdict.
-		_, leftOver, err = evm.DelegateCall(hookEOA, caller, target, input, cfg.GasLimit, value)
+		_, leftOverBudget, err = evm.DelegateCall(hookEOA, caller, target, input, budget, value)
 	case dispatchStaticCall:
-		_, leftOver, err = evm.StaticCall(caller, target, input, cfg.GasLimit)
+		_, leftOverBudget, err = evm.StaticCall(caller, target, input, budget)
 	case dispatchCreate:
-		_, created, leftOver, err = evm.Create(caller, input, cfg.GasLimit, value)
+		_, created, leftOverBudget, err = evm.Create(caller, input, budget, value)
 	case dispatchCreate2:
-		_, created, leftOver, err = evm.Create2(caller, input, cfg.GasLimit, value, uint256.NewInt(salt))
+		_, created, leftOverBudget, err = evm.Create2(caller, input, budget, value, uint256.NewInt(salt))
 	case dispatchCreateWithAddress:
 		// CreateWithAddress discards the address create() returns (evm.go:783),
 		// so the only address there is to report back is the one it was told.
@@ -162,9 +166,9 @@ func runDispatch(cfg *Config, variant uint8, target common.Address, input []byte
 		// the nonce assertions in checkDeploymentDispatch and
 		// TestCreateWithAddressDeploysWhereTold.
 		created = target
-		_, leftOver, err = evm.CreateWithAddress(caller, input, cfg.GasLimit, cfg.Value, target)
+		_, leftOverBudget, err = evm.CreateWithAddress(caller, input, budget, cfg.Value, target)
 	}
-	return created, leftOver, err
+	return created, leftOverBudget.RegularGas, err
 }
 
 // dispatchCreatedAddress derives the address a create variant must deploy at.
@@ -311,27 +315,15 @@ func FuzzHookDispatchVariants(f *testing.F) {
 		name := dispatchName(variant)
 
 		cfg, obs := newHookConfig(chainCfg, base, caller, value)
-		cfg.EVMConfig.EnableOpcodeOptimizations = optimized
-		// Save and restore the optimizer's process-global flag around the run.
-		// initNewContract (evm.go) calls compiler.DisableOptimization() on entry
-		// but compiler.EnableOptimization() only on its success path, so every
-		// create whose init code errors leaves the global off, and it leaks into
-		// every later test in this package (the same class as the graphql
-		// global-config pollution already on record for this repo).
-		//
-		// The flag is read by the compiler's background taskProcessor
-		// goroutines, which drain taskChannel asynchronously, so neither this
-		// write nor production's own is ordered against them. It is an
-		// atomic.Bool for that reason (opCodeProcessor.go) — as a plain bool the
-		// race is reported against initNewContract itself, and the optimized
-		// create seeds above reach it from this package.
-		defer func(was bool) {
-			if was {
-				compiler.EnableOptimization()
-			} else {
-				compiler.DisableOptimization()
-			}
-		}(compiler.IsEnabled())
+		// The `optimized` seed parameter is inert as of the v1.8.1 sync: BSC
+		// removed the opcode-level optimizer (core/opcodeCompiler) and
+		// vm.Config.EnableOpcodeOptimizations along with it, so there is no
+		// second interpreter for the dispatch to run under and no
+		// process-global optimizer flag to save and restore (COR-250's
+		// atomic.Bool went with the package). The parameter is kept so the
+		// committed seed corpus stays loadable; the seeds that set it now just
+		// re-run the base path.
+		_ = optimized
 		wantCreated := dispatchCreatedAddress(cfg, variant, caller, target, input, salt)
 		created, leftOver, err := runDispatch(cfg, variant, target, input, salt)
 

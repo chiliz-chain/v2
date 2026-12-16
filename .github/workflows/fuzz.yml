@@ -68,12 +68,19 @@ jobs:
     timeout-minutes: 180
     steps:
       - name: Install Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: 1.25.x
 
+      - name: Let Go fetch the toolchain go.mod asks for
+        # setup-go@v6 exports GOTOOLCHAIN=local, which fails the build when go.mod needs a newer
+        # patch than the one cached on the runner. A workflow-level env: does not override that
+        # export; a later GITHUB_ENV write does. bash: on Windows, run: defaults to PowerShell.
+        shell: bash
+        run: echo "GOTOOLCHAIN=auto" >> "$GITHUB_ENV"
+
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # Go writes the corpus it generates under $GOCACHE/fuzz, inside the cached
       # path, so this is what makes the weekly campaign compound instead of
@@ -82,7 +89,7 @@ jobs:
       # on is an exact hit whose post step skips the save — throwing away
       # everything each run discovered. github.run_id rotates it; the prefixes
       # below restore the newest previous corpus.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/go/pkg/mod
@@ -175,7 +182,7 @@ jobs:
 
       - name: Upload failing inputs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: fuzz-crashers-${{ github.run_id }}
           path: /tmp/fuzz-crashers
@@ -192,7 +199,7 @@ jobs:
       # main checkout is what failed.
       - name: Checkout notifier (independent of the main checkout)
         if: failure() || cancelled()
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           sparse-checkout: |
             .github/scripts

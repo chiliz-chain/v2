@@ -164,10 +164,7 @@ func TestDistributeIncomingDragon8FixSkipsTokenomicsRead(t *testing.T) {
 		t.Errorf("minted amount = %s, want %s", txs[0].Value(), wantAmount)
 	}
 
-	args, err := p.tokenomicsABI.Methods["deposit"].Inputs.Unpack(txs[0].Data()[4:])
-	if err != nil {
-		t.Fatalf("cannot unpack deposit calldata: %v", err)
-	}
+	args := depositArgs(t, p, txs[0])
 	if got := args[0].(common.Address); got != header.Coinbase {
 		t.Errorf("deposit validator = %v, want %v", got, header.Coinbase)
 	}
@@ -204,6 +201,91 @@ func TestDistributeIncomingLegacyDragon8StillReadsTokenomics(t *testing.T) {
 	}
 	if len(txs) != 0 {
 		t.Fatalf("no deposit may be emitted when the supply read fails, got %d txs", len(txs))
+	}
+}
+
+// depositArgs unpacks tx's Tokenomics deposit(validator, newTotalSupply, inflationPct) calldata.
+func depositArgs(t *testing.T, p *Parlia, tx *types.Transaction) []interface{} {
+	t.Helper()
+	args, err := p.tokenomicsABI.Methods["deposit"].Inputs.Unpack(tx.Data()[4:])
+	if err != nil {
+		t.Fatalf("cannot unpack deposit calldata: %v", err)
+	}
+	return args
+}
+
+// spicyDragon8TestConfig carries Spicy's Dragon8 schedule, including the COR-257
+// dragon8FixActivation that delays the table past its epoch. Times are golden
+// literals from config/embedded/spicy.json and Spicy's chain history.
+func spicyDragon8TestConfig() *params.ChainConfig {
+	dragon8Time, dragon8FixTime, activation := spicyDragon8Time, uint64(1717582793), spicyDragon8FixActive
+	c := dragon8TestConfig(&dragon8Time, &dragon8FixTime)
+	c.Dragon8FixActivation = &activation
+	return c
+}
+
+// Spicy ran legacy Dragon8 from dragon8FixTime until block 14,670,432 (COR-257), so a
+// block in that window must take the legacy branch and read the Tokenomics supply, and
+// the activation block must not.
+func TestDistributeIncomingSpicyDragon8FixActivation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		blockTime uint64
+		legacy    bool
+	}{
+		{"14670010 first block past dragon8FixTime", 1717582794, true},
+		{"14670431 last legacy block", 1717585236, true},
+		{"14670432 activation", 1717585240, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := spicyDragon8TestConfig()
+			p := newDragon8TestEngine(t, config)
+			parent, header := dragon8HeaderPair(tc.blockTime)
+
+			var txs []*types.Transaction
+			chain := &dragon8ChainContext{config: config, parent: parent, engine: p}
+			reachedEthAPI, err := runDistributeIncoming(p, newDragon8TestState(t), header, chain, &txs)
+			if reachedEthAPI != tc.legacy {
+				t.Fatalf("reached Tokenomics supply read = %v, want %v (legacy Dragon8 branch) [err: %v]",
+					reachedEthAPI, tc.legacy, err)
+			}
+			if tc.legacy {
+				return
+			}
+			if err != nil {
+				t.Fatalf("distributeIncoming at the Dragon8Fix activation: %v", err)
+			}
+			if len(txs) != 1 {
+				t.Fatalf("expected exactly 1 Tokenomics system tx, got %d", len(txs))
+			}
+			args := depositArgs(t, p, txs[0])
+			// Block 14,670,432's on-chain deposit inflationPct: year 0 of the table.
+			if got := args[2].(*big.Int); got.String() != "87961192355797800" {
+				t.Errorf("deposit inflationPct = %s, want 87961192355797800", got)
+			}
+		})
+	}
+}
+
+// Spicy's table years count from dragon8FixTime (1717582793), not from the activation:
+// the chain rolled over between blocks 25,167,795/796 and 35,671,733/734. Blocks up to
+// 25,168,610 (1749121237) would pick the wrong row if the epoch moved to 1717585240.
+func TestDragon8FixSpicyTableEpoch(t *testing.T) {
+	const epoch = uint64(1717582793)
+	for _, tc := range []struct {
+		time uint64
+		want string
+	}{
+		{1749118792, "87961192355797800"}, // 25,167,795: year 0
+		{1749118795, "72043432957447300"}, // 25,167,796: year 1
+		{1749121237, "72043432957447300"}, // 25,168,610: year 1
+		{1780654792, "72043432957447300"}, // 35,671,733: year 1
+		{1780654795, "55304937824698300"}, // 35,671,734: year 2
+	} {
+		got, _, _ := getNewSupplyForBlockDragon8Fix(epoch, tc.time)
+		if got.String() != tc.want {
+			t.Errorf("inflationPct at %d = %s, want %s", tc.time, got, tc.want)
+		}
 	}
 }
 

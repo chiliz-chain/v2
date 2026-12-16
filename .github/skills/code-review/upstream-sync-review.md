@@ -71,5 +71,11 @@ touched `Prepare`, `Seal`, `snapshot()` or worker ordering, the release needs a 
 devnet run (`dc.yaml`, 4 nodes, a few hundred blocks, all heads in lockstep). Say so in the review
 if the PR does not mention one.
 
+CI replays only the committed fixtures. A sync that touches `Finalize`, `distributeIncoming()`, the
+fork schedule or `EVM.Call`/`create` should also report a `replaycheck --full` run over the
+network's fork-activation blocks, a couple of epoch blocks and the Pepper8/Pipe8 blocks
+(`docs/replaycheck.md`). Ask for it if the PR does not show one; an exit-2 ("could not check")
+run is not a pass.
+
 Known intentional test skips carry a COR-39 comment; a new upstream test of that shape should be
 skipped the same way rather than fixed by touching the ABI.

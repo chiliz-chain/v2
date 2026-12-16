@@ -191,6 +191,7 @@ var compatForkTable = []compatFork{
 	{field: "Pepper8Time", cor218: true},
 	{field: "Pipe8Time", cor218: true},
 	{field: "DeployerProxySunsetTime", cor218: true},
+	{field: "NativeTransferEventTime", cor218: true},
 
 	// ---- Timestamp forks, all compared ----
 	{field: "ShanghaiTime", what: "Shanghai fork timestamp"},
@@ -209,7 +210,8 @@ var compatForkTable = []compatFork{
 	{field: "OsakaTime", what: "Osaka fork timestamp"},
 	{field: "MendelTime", what: "Mendel fork timestamp"},
 	{field: "PasteurTime", what: "Pasteur fork timestamp"},
-	{field: "VerkleTime", what: "Verkle fork timestamp"},
+	{field: "JennerTime", what: "Jenner fork timestamp"},
+	{field: "UBTTime", what: "UBT fork timestamp"},
 	{field: "BPO1Time", what: "BPO1 fork timestamp"},
 	{field: "BPO2Time", what: "BPO2 fork timestamp"},
 	{field: "BPO3Time", what: "BPO3 fork timestamp"},
@@ -522,7 +524,8 @@ var compatOrderedForks = []struct {
 	{field: "OsakaTime"},
 	{field: "MendelTime"},
 	{field: "PasteurTime"},
-	{field: "VerkleTime", optional: true},
+	{field: "JennerTime", optional: true},
+	{field: "UBTTime", optional: true},
 	{field: "BPO1Time", optional: true},
 	{field: "BPO2Time", optional: true},
 	{field: "BPO3Time", optional: true},
