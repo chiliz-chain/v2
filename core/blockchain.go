@@ -724,7 +724,11 @@ func (bc *BlockChain) cacheReceipts(hash common.Hash, receipts types.Receipts, b
 		blockBaseFee = big.NewInt(0)
 	}
 	for i, receipt := range receipts {
-		receipt.EffectiveGasPrice = big.NewInt(0).Add(blockBaseFee, txs[i].EffectiveGasTipValue(blockBaseFee))
+		// Use the same derivation as Receipt.DeriveFields, so that a receipt
+		// served from this cache matches the one later read back from the
+		// database. Adding the effective tip to the base fee reports the base
+		// fee for zero-gas-price system transactions.
+		receipt.EffectiveGasPrice = txs[i].EffectiveGasPrice(blockBaseFee)
 		if receipt.Logs == nil {
 			receipt.Logs = []*types.Log{}
 		}
